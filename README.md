@@ -100,6 +100,59 @@ Use the full path to the Python you installed the packages into. Restart the cli
 
 Or as a recipe: `run_recipe(name="krita_export", asset="test")` opens the asset and saves a layered `.kra` and a flat `.png`. The recipe lives in `plugins/krita/examples/`; copy it into `recipes/` to use it (every recipe in `recipes/` is checked at startup, so a recipe for a disabled plugin would stop the server).
 
+## Workflows
+
+You talk to Claude in plain words; it picks the tools and runs them in order. You do not type tool names. Every workflow below is the same shape: a file goes in as an **asset**, each step writes the next **version** of it into `work/<asset>/` (`v001_...`, `v002_...`), and `asset.json` there logs every step. Your original file is never changed.
+
+The server starts even if some programs are not installed: a plugin needs its program only when you use it.
+
+### 3ds Max scene → Blender
+
+**Once:** install the bridge (`python -m plugins.max.install`), set `[max] exe` and `[blender] exe` in `dcc_mcp.toml`. Max can be open or closed; Claude starts it if needed.
+
+**Say:** *"Import D:\scenes\house.max as house and bring it into Blender."*
+
+What happens:
+
+1. `import_asset` copies the scene to `work/house/v001_house.max`.
+2. `max_open` opens that copy in the Max window.
+3. `max_materials` reports, per material, what feeds base color, roughness, metallic and normal, and what will not transfer.
+4. `max_export_pbr` writes one FBX, the textures (copied, or baked by Max where Max changes them), lights, sky, cameras and the manifest.
+5. `blender_import_pbr` builds the `.blend`: every material rebuilt from the manifest, lights in a `Lights` collection, cameras in `Cameras`, the sky as the World.
+6. `blender.pbr_check` compares what is connected in Blender with what the manifest asked for.
+
+**You get** in `work/house/`: `v002_max.fbx` and `v002_max.json` with the `v002_max_tex/` folder, and `v004_blender.blend` — open it in Blender. Claude also tells you what did not transfer (for example an IES profile or a material class the plugin does not know).
+
+**After you change the scene:** save it in Max and say *"Import it again as house and bring it into Blender."* Maps that did not change come from the bake cache, so a repeat is much faster.
+
+**As one step:** copy `plugins/max/examples/max_to_blender.yaml` into `recipes/`, then say *"Run the max_to_blender recipe on house."*
+
+### Check a model, convert it and render a preview (Blender)
+
+**Say:** *"Import D:\models\chair.fbx as chair. Check it has fewer than 50,000 triangles, save it as GLB and render a preview."*
+
+`blender.info` lists objects, triangles, UV layers and materials and fails above the limit; `blender.export` writes `v002_blender.glb`; `blender.render` writes `v003_blender.png` (it places a camera and a light if the scene has none). The recipe `plugins/blender/examples/blender_preview.yaml` does the same in one step.
+
+### Edit an image (Krita)
+
+**Once:** `python -m plugins.krita.install`, Krita closed while it runs; set `[krita] exe`.
+
+**Say:** *"Open D:\images\poster.png in Krita as poster, add a layer called Ink on top and save it as PNG and KRA."*
+
+The image opens in the Krita window, where you can keep working by hand. Each save is a new version: `v002_krita.png`, `v003_krita.kra`.
+
+### Put a rough cut together (CapCut)
+
+**Once:** in each draft you edit, add one text layer by hand, and apply by hand every transition or effect you want Claude to use: new items are copied from ones CapCut wrote.
+
+**Say:** *"In the CapCut draft Trip, put D:\clips\a.mp4 and D:\clips\b.mp4 on the timeline, add the title 'Day 1' over the first clip and save."*
+
+The project must be closed in CapCut while Claude edits it; open it afterwards to watch and export. Every save backs up the old files to `<draft>/.dccmcp_backup/`.
+
+### Go back
+
+*"Show the history of house"* lists every version and step. *"Open house@v001 in Max again"* works from an older version; nothing is deleted.
+
 ## Tools
 
 `list_operations`, `describe_operation`, `run_operation`, `list_recipes`, `run_recipe`, `start_session`, `stop_session`, `session_status`, `import_asset`, `asset_history`, plus a plugin's most used operations as their own tools (`krita_open`, `krita_action`, `krita_save`, `blender_info`, `blender_export`, `blender_render`, `capcut_read`, `capcut_add`, `capcut_text`, `capcut_edit`, `capcut_apply`, `capcut_save`, `max_open`, `max_materials`, `max_export_pbr`, `blender_import_pbr`).
