@@ -15,6 +15,12 @@ class AssetError(ValueError):
     pass
 
 
+def _number(file_name: str) -> int | None:
+    """'v012_max.json' -> 12."""
+    m = re.match(r"v(\d{3,})_", file_name)
+    return int(m.group(1)) if m else None
+
+
 class AssetStore:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -50,17 +56,20 @@ class AssetStore:
         return {"asset": name, "version": 1, "file": str(dst)}
 
     def resolve(self, ref: str) -> tuple[str, Path]:
-        """'name' -> latest version, 'name@v002' -> that version."""
+        """'name' -> latest version, 'name@v002' -> that version. Versions are found by the number in the file
+        name; one step may write several files under one number, and then the last one it wrote is meant."""
         name, _, ver = ref.partition("@")
         versions = self._meta(name)["versions"]
         if not ver:
             return name, self._dir(name) / versions[-1]
-        if not re.fullmatch(r"v\d{3}", ver) or int(ver[1:]) > len(versions) or ver == "v000":
-            raise AssetError(f"asset {name!r} has no version {ver!r}")
-        return name, self._dir(name) / versions[int(ver[1:]) - 1]
+        found = [v for v in versions if _number(v) == _number(ver + "_")] if re.fullmatch(r"v\d{3,}", ver) else []
+        if not found:
+            have = ", ".join(sorted({f"v{_number(v):03d}" for v in versions if _number(v)}))
+            raise AssetError(f"asset {name!r} has no version {ver!r}; it has {have}")
+        return name, self._dir(name) / found[-1]
 
     def next_path(self, name: str, tag: str, ext: str) -> Path:
-        n = len(self._meta(name)["versions"]) + 1
+        n = max((_number(v) or 0 for v in self._meta(name)["versions"]), default=0) + 1
         return self._dir(name) / f"v{n:03d}_{tag}.{ext.lstrip('.')}"
 
     def commit(self, name: str, files: list[str], record: dict) -> None:

@@ -122,3 +122,34 @@ def test_stop_session_closes_program_and_refuses_when_busy(core):
     session.state = "ready"
     stop("fake")
     assert core.runner.sessions.status() == {} and session.backend.alive is False
+
+
+def test_one_version_number_with_two_files(tmp_path):
+    # max.export_pbr writes v002_max.fbx and v002_max.json under one number; @v002 is the last of them
+    from dcc_mcp.assets import AssetStore
+    src = tmp_path / "house.max"
+    src.write_text("max", encoding="utf-8")
+    store = AssetStore(tmp_path / "work")
+    store.import_file("house", src)
+    pair = [store.next_path("house", "max", "fbx"), store.next_path("house", "max", "json")]
+    for p in pair:
+        p.write_text("x", encoding="utf-8")
+    store.commit("house", [str(p) for p in pair], {"key": "max.export_pbr"})
+    assert store.resolve("house@v002")[1].name == "v002_max.json"
+    assert store.resolve("house")[1].name == "v002_max.json"
+    assert store.next_path("house", "blender", "blend").name == "v003_blender.blend"
+    with pytest.raises(AssetError, match="no version 'v003'.*v001, v002"):
+        store.resolve("house@v003")
+
+
+def test_numbering_follows_file_names_not_list_length(tmp_path):
+    from dcc_mcp.assets import AssetStore
+    src = tmp_path / "a.png"
+    src.write_text("p", encoding="utf-8")
+    store = AssetStore(tmp_path / "work")
+    store.import_file("a", src)
+    meta = store.info("a")
+    meta["versions"] = ["v001_a.png", "v007_krita.png"]  # versions removed from the list by hand
+    store._save("a", meta)
+    assert store.next_path("a", "krita", "png").name == "v008_krita.png"
+    assert store.resolve("a@v007")[1].name == "v007_krita.png"

@@ -18,7 +18,7 @@ MCP client ──stdio──> dcc_mcp (core) ─┬─> plugins/krita/backend.py
 
 What the core gives every plugin:
 
-- **Assets with versions.** `import_asset` copies a file into `work/<name>/v001_...`. Every operation that writes produces the next version (`v002_krita.kra`, `v003_krita.png`...) and a log entry in `asset.json`. Older versions stay; pass `name@v002` to work from one.
+- **Assets with versions.** `import_asset` copies a file into `work/<name>/v001_...`. Every operation that writes produces the next version (`v002_krita.kra`, `v003_krita.png`...) and a log entry in `asset.json`. Older versions stay; pass `name@v002` to work from one. A step that writes several files (an FBX and its manifest) writes them under one number, and `name@v002` means the last of them.
 - **Recipes.** A YAML list of steps that run in order, with parameters and `on_fail: stop | warn`.
 - **Sessions.** Starts the program or attaches to a running one, notices when it is gone and restarts it on the next call.
 - **A fixed tool list.** The model sees about ten tools. New operations are reached through `run_operation`, so the list does not grow with every plugin.
@@ -121,7 +121,7 @@ What happens:
 5. `blender_import_pbr` builds the `.blend`: every material rebuilt from the manifest, lights in a `Lights` collection, cameras in `Cameras`, the sky as the World.
 6. `blender.pbr_check` compares what is connected in Blender with what the manifest asked for.
 
-**You get** in `work/house/`: `v002_max.fbx` and `v002_max.json` with the `v002_max_tex/` folder, and `v004_blender.blend` — open it in Blender. Claude also tells you what did not transfer (for example an IES profile or a material class the plugin does not know).
+**You get** in `work/house/`: `v002_max.fbx` and `v002_max.json` with the `v002_max_tex/` folder, and `v003_blender.blend` — open it in Blender. Claude also tells you what did not transfer (for example an IES profile or a material class the plugin does not know).
 
 **After you change the scene:** save it in Max and say *"Import it again as house and bring it into Blender."* Maps that did not change come from the bake cache, so a repeat is much faster.
 
@@ -151,7 +151,7 @@ The project must be closed in CapCut while Claude edits it; open it afterwards t
 
 ### Go back
 
-*"Show the history of house"* lists every version and step. *"Open house@v001 in Max again"* works from an older version; nothing is deleted.
+*"Show the history of house"* lists every version and step. *"Bring house@v002 into Blender again"* works from an older version (`@v002` is the manifest that version wrote); nothing is deleted.
 
 ## Tools
 
