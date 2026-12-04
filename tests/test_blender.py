@@ -257,3 +257,11 @@ def test_node_plan_takes_colorspace_and_bump_from_the_manifest(run_mod, tmp_path
                               "normal": {"file": "h.png", "uv": 1, "colorspace": "sRGB", "bump": True}}, tmp_path)
     assert plan["Roughness"]["colorspace"] == "sRGB"  # Max read it with gamma 2.2: match what Max shows
     assert plan["Normal"]["bump"] is True and plan["Normal"]["normal"] is False and plan["Normal"]["flip_green"] is False
+
+
+def test_fbx_slot_placeholders_are_known_with_blender_number_suffix(run_mod):
+    multis = {"Chair_Multi"}
+    assert run_mod.empty_slot_of("Chair_Multi Slot #2", multis)
+    assert run_mod.empty_slot_of("Chair_Multi Slot #2.003", multis)  # several objects: Blender numbers them
+    assert not run_mod.empty_slot_of("Other Slot #2", multis)
+    assert not run_mod.empty_slot_of("Chair_Multi", multis)

@@ -151,8 +151,8 @@ def test_bump_height_map_and_manifest_colorspace(tmp_path):
     runner.import_pbr(str(manifest), str(out))
     bpy.ops.wm.open_mainfile(filepath=str(out))
     bsdf = next(n for n in bpy.data.materials["Bumpy"].node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-    bump = linked_from(bsdf.inputs["Normal"])
-    assert bump.type == "BUMP" and linked_from(bump.inputs["Height"]).type == "TEX_IMAGE"
+    nm = linked_from(bsdf.inputs["Normal"])  # the height map arrives converted to a normal map
+    assert nm.type == "NORMAL_MAP" and "v003_blender_tex" in linked_from(nm.inputs["Color"]).image.filepath
     assert linked_from(bsdf.inputs["Roughness"]).image.colorspace_settings.name == "sRGB"
     assert runner.pbr_check()["mismatches"] == []
 
@@ -292,3 +292,57 @@ def test_fbx_placeholder_for_an_empty_sub_material_is_not_a_warning(tmp_path):
     path.write_text(json.dumps(man), encoding="utf-8")
     r = runner.import_pbr(str(path), str(tmp_path / "v004_blender.blend"))
     assert r["warnings"] == [] and r["empty_slots"] == ["Material #2 Slot #4"]
+
+
+def test_map_amount_and_bump_strength(exported):
+    manifest, out = exported
+    man = json.loads(manifest.read_text(encoding="utf-8"))
+    brick = man["materials"]["Brick"]
+    brick["roughness"]["mix"] = {"amount": 0.35, "value": 0.2}
+    brick["base_color"]["mix"] = {"amount": 0.25, "value": [0.1, 0.2, 0.3]}
+    brick["normal"] = {"file": "Brick_normal.png", "uv": 1, "bump": True, "strength": -0.1}
+    manifest.write_text(json.dumps(man), encoding="utf-8")
+    runner.import_pbr(str(manifest), str(out))
+    assert runner.pbr_check()["mismatches"] == []
+    got = runner.read_material(bpy.data.materials["Brick"])
+    assert got["Roughness"]["mix"] == pytest.approx(0.35) and got["Roughness"]["invert"] is True
+    assert got["Base Color"]["mix"] == pytest.approx(0.25)
+    nm = next(n for n in bpy.data.materials["Brick"].node_tree.nodes if n.type == "NORMAL_MAP")
+    assert nm.inputs["Strength"].default_value == pytest.approx(0.1)  # negative: the height is inverted instead
+
+
+def ramp_png(path: Path, w=16, h=8) -> None:
+    """Height rising left to right: the normal must lean left (-X) and stay level in Y."""
+    img = bpy.data.images.new(path.stem, w, h)
+    px = []
+    for _y in range(h):
+        for x in range(w):
+            v = x / (w - 1)
+            px += [v, v, v, 1.0]
+    img.pixels = px
+    img.filepath_raw = str(path)
+    img.file_format = "PNG"
+    img.save()
+
+
+def test_height_map_becomes_a_normal_map(exported):
+    import numpy as np
+    manifest, out = exported
+    ramp_png(manifest.parent / "v003_max_tex" / "Brick_height.png")
+    man = json.loads(manifest.read_text(encoding="utf-8"))
+    man["materials"]["Brick"]["normal"] = {"file": "Brick_height.png", "uv": 1, "bump": True, "strength": 0.3}
+    manifest.write_text(json.dumps(man), encoding="utf-8")
+    runner.import_pbr(str(manifest), str(out))
+    assert runner.pbr_check()["mismatches"] == []
+    got = runner.read_material(bpy.data.materials["Brick"])["Normal"]
+    assert got["normal"] is True and got["bump"] is False and got["colorspace"] == "Non-Color"
+    made = Path(got["image"])
+    assert made.exists() and made.parent == out.parent / f"{out.stem}_tex"
+    img = bpy.data.images.load(str(made), check_existing=False)
+    img.colorspace_settings.name = "Non-Color"
+    px = np.array(img.pixels[:]).reshape(img.size[1], img.size[0], -1)
+    mid = px[4, 4:12, :3].mean(axis=0)
+    assert mid[0] < 0.45 and abs(mid[1] - 0.5) < 0.02 and mid[2] > 0.5  # leans -X, level in Y, faces +Z
+    nm = next(n for n in bpy.data.materials["Brick"].node_tree.nodes if n.type == "NORMAL_MAP")
+    assert nm.inputs["Strength"].default_value == pytest.approx(0.3)
+    assert not any(n.type in ("BUMP", "COMBINE_COLOR") for n in bpy.data.materials["Brick"].node_tree.nodes)

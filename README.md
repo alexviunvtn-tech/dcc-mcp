@@ -7,7 +7,7 @@ Four plugins ship with it:
 - **Krita** — through a small bridge that runs inside an open Krita window. Tested with Krita 5.3.2.1 and 5.3.4.1 on Windows.
 - **Blender** — in the background: every call is its own `blender -b`, so nothing needs installing in Blender. Tested with Blender 5.2.2 LTS on Windows: import and export in all seven formats, renders in Workbench and EEVEE.
 - **CapCut** (desktop) — edits CapCut's draft files while the project is closed: no window to drive, no account. Tested with CapCut 9.8.0 on Windows: clips, images, audio, text, cuts, speed, position, transitions, filters, effects and animations, each opened in CapCut afterwards.
-- **3ds Max** — through a bridge inside an open 3ds Max window. Its job is getting a scene into Blender with materials that look right: one FBX, the base color / roughness / metallic / normal textures, lights, sky and cameras, and a manifest from which Blender rebuilds every material. Tested with 3ds Max 2026.3.2 and Corona 14 on a real interior scene (924 objects, 6.7 million polygons, 404 materials, 96 lights).
+- **3ds Max** — through a bridge inside an open 3ds Max window. Its job is getting a scene into Blender with materials that look right: one FBX, the base color / roughness / metallic / normal textures, lights, sky and cameras, and a manifest from which Blender rebuilds every material. Tested with 3ds Max 2026.3.2 on two real interior scenes: one in Corona 14 (924 objects, 6.7 million polygons, 404 materials, 96 lights) and one in V-Ray 7.5 (2,109 objects, 118 materials, 3 cameras).
 
 ```
 MCP client ──stdio──> dcc_mcp (core) ─┬─> plugins/krita/backend.py ──TCP 127.0.0.1──> dccmcp_bridge (inside Krita) ──> Krita Python API
@@ -47,7 +47,7 @@ What it costs:
 - Krita 5.x with Python plugins enabled (the default build has them), for the Krita plugin
 - Blender 4.2 or newer, for the Blender plugin
 - CapCut desktop and `ffprobe` from [ffmpeg](https://ffmpeg.org), for the CapCut plugin
-- 3ds Max 2026 (it brings Python 3.11 and PySide6), for the 3ds Max plugin; Corona is optional
+- 3ds Max 2026 (it brings Python 3.11 and PySide6), for the 3ds Max plugin; Corona or V-Ray if the scene uses them (the trial is enough: Max must load their materials, nothing is rendered)
 - An MCP client, for example Claude Desktop
 
 ## Install
@@ -121,7 +121,7 @@ What happens:
 5. `blender_import_pbr` builds the `.blend`: every material rebuilt from the manifest, lights in a `Lights` collection, cameras in `Cameras`, the sky as the World.
 6. `blender.pbr_check` compares what is connected in Blender with what the manifest asked for.
 
-**You get** in `work/house/`: `v002_max.fbx` and `v002_max.json` with the `v002_max_tex/` folder, and `v003_blender.blend` — open it in Blender. Claude also tells you what did not transfer (for example an IES profile or a material class the plugin does not know).
+**You get** in `work/house/`: `v002_max.fbx` and `v002_max.json` with the `v002_max_tex/` folder, and `v003_blender.blend` with `v003_blender_tex/` (normal maps made from height maps) — open the `.blend` in Blender. Claude also tells you what did not transfer (for example an IES profile or a material class the plugin does not know).
 
 **After you change the scene:** save it in Max and say *"Import it again as house and bring it into Blender."* Maps that did not change come from the bake cache, so a repeat is much faster.
 
@@ -235,16 +235,18 @@ The flow: `import_asset(name="house", path="D:\\scenes\\house.max")`, `max_open`
 
 FBX on its own loses Max materials: Blender gets a plain colour or the wrong texture. Here Max says what feeds each slot, and Blender builds the material from that, so nothing is guessed on either side.
 
-- **Materials.** Physical, OpenPBR, PBR Metal/Rough, Standard, Multi/Sub-Object, CoronaPhysicalMtl, CoronaLayeredMtl (its base material), CoronaRaySwitchMtl (the material the camera sees), CoronaLightMtl (emission: colour or texture, strength = Corona intensity). VRayMtl is in the table from the V-Ray docs, untested. An unknown class is reported with its property names, never guessed.
-- **Textures.** A plain image is copied as it is. Anything Max changes on the way (tiling, Color Correction, Mix, Composite, an unusual gamma) is baked by Max itself with `renderMap` (`bake_size`, 4096 by default). Each image goes to Blender in the colour space Max reads it in (sRGB or Non-Color). Glossiness is inverted to roughness; normal maps keep their flip-green setting; a height map in a bump slot becomes a Bump node.
+- **Materials.** Physical, OpenPBR, PBR Metal/Rough, Standard, Multi/Sub-Object; Corona: CoronaPhysicalMtl, CoronaLayeredMtl (its base material), CoronaRaySwitchMtl (the material the camera sees), CoronaLightMtl (emission: colour or texture, strength = Corona intensity); V-Ray: VRayMtl, VRayBlendMtl (its base material), VRayLightMtl (emission). Property names were read from the installed renderers, not taken from docs. An unknown class is reported with its property names, never guessed.
+- **Textures.** A plain image is copied as it is. Anything Max changes on the way (tiling, Color Correction, Mix, Composite, an unusual gamma) is baked by Max itself with `renderMap` (`bake_size`, 4096 by default). Glossiness is inverted to roughness. A map at less than 100% (V-Ray's map multipliers, Corona's map amounts) is mixed with the slot's value in the same proportion as in Max.
+- **Colour space, measured.** How Max reads each image depends on the scene's colour mode and the map's own settings (in an Unmanaged scene Max uses the bytes as they are, whatever the gamma says). So before the export Max reads a grey test image with the same class and settings as each map, and the image goes to Blender as sRGB or Non-Color accordingly. How `renderMap` writes baked files is measured the same way.
+- **Normal, never bump.** A normal map anywhere in the bump slot wins, and a height map beside it is dropped. A height map alone is turned into a tangent-space normal map by `blender.import_pbr` (written next to the `.blend`, in `<blend>_tex/`). The slope scale of that conversion is a convention (the steepest 1% of slopes become 45 degrees); the bump amount from Max becomes the Normal Map node's Strength, which you can change in Blender. Normal maps keep their flip-green setting.
 - **Maps that depend on geometry or view** (Falloff, Noise, Cellular, Dent, Triplanar, Corona AO) cannot be baked over UV. Their effect is dropped and the first image inside them is used, or Blender's default if there is none; each case is in the report.
 - **Bake cache.** Baked maps are kept in `work/<asset>/bake_cache`. An unchanged map (same map tree, same source files, same size) is not baked again: on the test scene a repeat export went from about 5 minutes to under 2.
 - **Lights.** CoronaLight spheres, rectangles and disks go to a `Lights` collection with size, colour, visibility and power. Corona's default unit is W/(sr·m²), its "image" units; Blender's power for the same radiance is π × intensity × emitting area in m², checked by rendering in Blender 5.2. IES profiles, directionality and cylinder lights are reported, not transferred.
 - **Sky.** A CoronaSky environment becomes Blender's World: the zenith, horizon and ground colours are read from what Max evaluates, not from a formula. The sun direction is not transferred.
-- **Cameras.** Position, horizontal field of view (what Max's `fov` always is), clipping, the render size and the active camera go to a `Cameras` collection. Physical camera lens shift and tilt are reported.
+- **Cameras.** Every camera goes to a `Cameras` collection with its position, horizontal field of view (what Max's `fov` always is) and clipping, plus the render size and the active camera. Camera modifiers (Camera Correction...) are dropped; Physical camera lens shift and tilt are reported.
 - **Not exported:** particle emitters, light and camera targets, objects without faces.
 - **Names.** `rename_duplicates: true` gives clashing material and object names `_2`, `_3` for the export only and restores them afterwards; the scene in the window is left as it was.
-- **Colour.** In 3ds Max's Gamma colour mode, colour values are already linear (gamma only changes how the picker shows them), the same space Blender uses. Other colour modes are reported.
+- **Colour values.** In 3ds Max's Gamma and Unmanaged colour modes, colour values reach the renderer as stored (gamma only changes how the picker shows them), the same space Blender uses. An OCIO colour mode is reported.
 
 Every export ends with a list of what did not transfer. Nothing is written back into the `.max` file.
 
@@ -268,7 +270,8 @@ Every export ends with a list of what did not transfer. Nothing is written back 
 - Blender works only in the background: no live window yet, and every call starts Blender again, which costs a few seconds.
 - The model gets JSON back, not a picture of the canvas.
 - CapCut: the project must be closed; no new projects (make one in CapCut); only effects you have applied by hand once; Pro effects still need Pro to export. Tested on 9.8.0 only, and CapCut 10.x is reported to reject drafts written by other tools.
-- 3ds Max works only with an open window (`live`), on Windows. Tested with 3ds Max 2026.3.2 and Corona 14; V-Ray is not tested.
+- 3ds Max works only with an open window (`live`), on Windows. Tested with 3ds Max 2026.3.2, Corona 14 and V-Ray 7.50.02. VRayLightMtl strength follows the V-Ray docs and is not measured; V-Ray lights, sun and sky are not transferred yet.
+- An older V-Ray scene asks two questions when it opens (newer V-Ray features, Irradiance map → Brute force); answer No, they only concern V-Ray rendering.
 - Max → Blender: a long export can outlast the client's wait for an answer. It still finishes and is logged; `asset_history` shows the result.
 - Windows is the tested platform. The code has Linux paths for the bridge and installer, but they are untested.
 

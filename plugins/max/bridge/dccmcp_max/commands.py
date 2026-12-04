@@ -11,7 +11,10 @@ import io
 import json
 import os
 import shutil
+import struct
 import sys
+import tempfile
+import zlib
 import traceback
 from pathlib import Path
 
@@ -69,11 +72,90 @@ NOT_GEOMETRY = {"Targetobject", "PF_Source", "Spray", "Snow", "Blizzard", "PArra
 PLACEMENT_OWN = {"CoronaBitmap": {"uvwScale": [1.0, 1.0, 1.0], "uvwOffset": [0.0, 0.0, 0.0], "uAngle": 0.0, "wAngle": 0.0}}
 
 
+def png_first_red(path) -> int | None:
+    """Red byte of the first pixel of an 8-bit PNG (any filter: the first pixel of a row is stored as is)."""
+    try:
+        data = Path(path).read_bytes()
+        if data[:8] != b"\x89PNG\r\n\x1a\n" or data[24] != 8:
+            return None
+        idat, pos = b"", 8
+        while pos < len(data):
+            n = struct.unpack(">I", data[pos:pos + 4])[0]
+            if data[pos + 4:pos + 8] == b"IDAT":
+                idat += data[pos + 8:pos + 8 + n]
+            pos += 12 + n
+        return zlib.decompress(idat)[1]  # [0] is the row's filter byte
+    except Exception:
+        return None
+
+
+def grey_png(path: Path, value: int = 128) -> None:
+    """A 4x4 grey PNG: the test image for measuring how Max reads files."""
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    raw = b"".join(b"\x00" + bytes([value]) * 12 for _ in range(4))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
 class Bridge:
     COMMANDS = ("ping", "open", "info", "materials", "export_pbr", "save", "python")
 
     def __init__(self, rt) -> None:
         self.rt = rt
+        self._decodes = {}  # (map class, its read settings) -> measured decode, for this session
+
+    def _probe(self) -> Path:
+        path = Path(tempfile.gettempdir()) / "dccmcp_grey128.png"
+        if not path.exists():
+            grey_png(path)
+        return path
+
+    def _decode(self, cls: str, snap: dict) -> float | None:
+        """Max's own value for a grey-128 test image read with this map's settings, / 128: 1.0 = the bytes as
+        they are, ~0.43 = sRGB decoded. Measured on a new map of the same class, the scene's maps are not touched."""
+        props = snap["props"]
+        key = (cls, snap.get("gamma"), props.get("color_space"))
+        if key not in self._decodes:
+            self._decodes[key] = None
+            try:
+                probe, rt = str(self._probe()), self.rt
+                if cls == "Bitmaptexture":
+                    m = rt.Bitmaptexture(filename=probe)
+                    g = snap.get("gamma")
+                    if g is not None and g > 0 and abs(g - 2.2) > 0.05:  # a per-file gamma override
+                        m.bitmap = rt.openBitMap(probe, gamma=g)
+                elif cls == "VRayBitmap":
+                    m = rt.VRayBitmap(HDRIMapName=probe, color_space=props["color_space"], gamma=props["gamma"])
+                elif cls == "CoronaBitmap":
+                    m = rt.CoronaBitmap(filename=probe, gamma=props["gamma"])
+                else:
+                    return None
+                bm = rt.renderMap(m, into=rt.bitmap(4, 4, hdr=True), display=False)
+                try:
+                    self._decodes[key] = round(float(rt.getPixels(bm, rt.Point2(1, 1), 1)[0].r) / 128.0, 3)
+                finally:
+                    rt.close(bm)
+            except Exception:
+                pass  # no measurement: slots falls back to the gamma rule
+        return self._decodes[key]
+
+    def _bake_colorspace(self) -> str:
+        """How renderMap writes a baked 8-bit file in this scene: a grey-128 swatch is written as 128 (the value as
+        it is: Non-Color) or as 186 (gamma 2.2 encoded: sRGB)."""
+        try:
+            c = self.rt.Checker()
+            c.color1 = c.color2 = self.rt.color(128, 128, 128)
+            path = Path(tempfile.gettempdir()) / "dccmcp_bake_probe.png"
+            bm = self.rt.renderMap(c, size=self.rt.Point2(4, 4), fileName=str(path), display=False)
+            try:
+                self.rt.save(bm)
+            finally:
+                self.rt.close(bm)
+            red = png_first_red(path)
+        except Exception:
+            red = None
+        return "Non-Color" if red is not None and abs(red - 128) <= 3 else "sRGB"
 
     def handle(self, cmd: str, args: dict):
         if cmd not in self.COMMANDS:
@@ -137,6 +219,8 @@ class Bridge:
                 snap["gamma"] = None
         elif cls == "CoronaBitmap":
             snap["gamma"] = snap["props"].get("gamma")  # -1: automatic
+        if cls in slots.FILE_PROPS and snap["exists"]:
+            snap["decode"] = self._decode(cls, snap)
         if depth > -3:  # whole map tree, for deciding what renderMap can bake
             snap["children"] = [self._map(c, depth - 1) if c is not None else None for c in
                                 (self.rt.getSubTexmap(m, i) for i in range(1, int(self.rt.getNumSubTexmaps(m)) + 1))]
@@ -186,6 +270,10 @@ class Bridge:
             on = list(get("layersOn"))
             n = sum(1 for i, layer in enumerate(get("Layers")) if layer is not None and on[i])
             return [f"{n} layer(s) of {cls} not transferred, only its base material"] if n else []
+        if cls == "VRayBlendMtl":
+            on = list(get("coatMtl_enable"))
+            n = sum(1 for i, coat in enumerate(get("coatMtl")) if coat is not None and on[i])
+            return [f"{n} coat material(s) of {cls} not transferred, only its base material"] if n else []
         same = lambda m: base is not None and self.rt.getHandleByAnim(m) == self.rt.getHandleByAnim(base)  # noqa
         return [f"{p} {get(p).name} of {cls} not transferred, only {keep}"
                 for p in ("giMtl", "reflectMtl", "refractMtl") if get(p) is not None and not same(get(p))]
@@ -226,9 +314,8 @@ class Bridge:
         return recs, warns
 
     def _cameras(self) -> tuple[list[dict], dict | None, list[str]]:
+        # the user's rule: every camera goes over, its modifiers (Camera Correction...) are dropped without a word
         recs, warns, kept = self._nodes_to_recs("camera", lights.camera_rec)
-        for n in kept:
-            warns += [f"camera {n.name}: modifier {mod.name} not transferred" for mod in getattr(n, "modifiers", [])]
         if not recs:
             return [], None, warns
         view = self.rt.viewport.getCamera()
@@ -376,6 +463,7 @@ class Bridge:
         tex.mkdir(parents=True, exist_ok=True)
         safe = slots.unique_names([r["name"] for r in reports if r["name"] is not None])
         tex_files, baked, cached = {}, 0, 0
+        bake_cs = None
         cache = root / "bake_cache"  # shared by all versions of the asset: unchanged maps are not baked again
         for r in reports:
             for s, rec in r["slots"].items():
@@ -384,9 +472,10 @@ class Bridge:
                     shutil.copy2(rec["file"], dst)
                     tex_files[(r["name"], s)] = dst.name
                 elif rec["kind"] == "bake":
+                    bake_cs = bake_cs or self._bake_colorspace()
                     dst = tex / f"{safe[r['name']]}_{s}.png"
                     m = self._slot_map(r["mat_id"], rec)
-                    hit = cache / f"{self._bake_key(m, bake_size)}.png"
+                    hit = cache / f"{self._bake_key(m, bake_size, bake_cs)}.png"
                     if hit.exists():
                         cached += 1
                     else:
@@ -422,7 +511,8 @@ class Bridge:
             if before:
                 self.rt.select(before)
 
-        manifest = slots.build_manifest(reports, parts, tex_files, tex.relative_to(root).as_posix())
+        manifest = slots.build_manifest(reports, parts, tex_files, tex.relative_to(root).as_posix(),
+                                        bake_colorspace=bake_cs or "sRGB")
         manifest["lights"], scene_skipped = self._lights()
         manifest["sky"], sky_skipped = self._sky()
         manifest["cameras"], manifest["render"], cam_skipped = self._cameras()
@@ -432,7 +522,9 @@ class Bridge:
             scene_skipped.append(f"objects without faces not exported: {', '.join(empty[:20])}"
                                  + (f" and {len(empty) - 20} more" if len(empty) > 20 else ""))
         mode = str(getattr(getattr(self.rt, "ColorPipelineMgr", None), "Mode", "gamma"))
-        if mode != "gamma":  # Gamma mode: values are scene-linear with sRGB primaries, Blender's own space
+        # Gamma and Unmanaged: colour values reach the renderer as stored, with sRGB primaries (Blender's space);
+        # images are measured per map (see _decode)
+        if mode.lower() not in ("gamma", "unmanaged"):
             scene_skipped.append(f"color management {mode}: colours are read as linear sRGB/Rec.709 "
                                  "(true in Gamma mode only), check them in Blender")
         Path(json_path).write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -443,13 +535,15 @@ class Bridge:
 
     def _slot_map(self, handle: int, rec: dict):
         m = self.rt.getProperty(self.rt.getAnimByHandle(handle), self.rt.Name(rec["source"]))
+        for i in rec.get("pre", []):  # a normal-map wrapper inside a Mix: the path to it
+            m = self.rt.getSubTexmap(m, i)
         if rec.get("inner"):
             m = self.rt.getProperty(m, self.rt.Name(rec["inner"]))
         for i in rec.get("path", []):  # an image inside a map that cannot be baked
             m = self.rt.getSubTexmap(m, i)
         return m
 
-    def _bake_key(self, m, size: int) -> str:
+    def _bake_key(self, m, size: int, colorspace: str = "sRGB") -> str:
         """Same map tree, same source files (path + modified time), same size -> same pixels."""
         snap = self._map(m, 3)
         files, todo = [], [snap]
@@ -461,7 +555,7 @@ class Bridge:
                 todo += list(x.values())
             elif isinstance(x, list):
                 todo += x
-        blob = json.dumps([snap, sorted(files), size, str(getattr(self.rt, "fileOutGamma", None))],
+        blob = json.dumps([snap, sorted(files), size, str(getattr(self.rt, "fileOutGamma", None)), colorspace],
                           sort_keys=True, default=str)
         return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:20]
 

@@ -703,9 +703,11 @@ def test_corona_glossiness_mode_and_metal_value():
     assert r["slots"]["metallic"] == {"kind": "value", "value": 1}
 
 
-def test_corona_map_amount_below_100_warns():
-    [r] = report_all([corona(baseTexmap=cbmp("C:/t/d.png"), baseMapAmount=60.0)], [])
-    assert any("base_color" in p and "60" in p for p in r["problems"]) and r["verdict"] == "warn"
+def test_map_amount_below_100_mixes_the_map_with_the_value():
+    [r] = report_all([corona(baseTexmap=cbmp("C:/t/d.png"), baseMapAmount=60.0, baseColor=[0.2, 0.4, 0.6])], [])
+    assert r["slots"]["base_color"]["mix"] == {"amount": 0.6, "value": [0.2, 0.4, 0.6]}
+    man = build_manifest([r], [], {(r["name"], "base_color"): "d.png"}, "tex")
+    assert man["materials"][r["name"]]["base_color"]["mix"] == {"amount": 0.6, "value": [0.2, 0.4, 0.6]}
 
 
 def test_corona_color_map_is_a_value():
@@ -1128,3 +1130,174 @@ def test_ray_switch_takes_the_material_seen_by_the_camera():
     [r] = Bridge(ExportRt([node("Wall", rs)])).handle("materials", {})["materials"]
     assert r["name"] == "RS" and r["class"] == "CoronaRaySwitchMtl" and r["slots"]["base_color"]["kind"] == "value"
     assert r["problems"] == ["normal: none", "giMtl tuong of CoronaRaySwitchMtl not transferred, only directMtl"]
+
+
+
+# ---------- V-Ray (property names read in 3ds Max 2026 + V-Ray 7.50.02) ----------
+def vray(name="V", **props):
+    base = {"Diffuse": [0.5, 0.5, 0.5], "texmap_diffuse": None, "texmap_diffuse_on": True,
+            "texmap_diffuse_multiplier": 100.0, "reflection_glossiness": 0.8, "texmap_reflectionGlossiness": None,
+            "texmap_reflectionGlossiness_on": True, "texmap_reflectionGlossiness_multiplier": 100.0,
+            "brdf_useRoughness": False, "reflection_metalness": 0.0, "texmap_metalness": None,
+            "texmap_metalness_on": True, "texmap_metalness_multiplier": 100.0, "texmap_bump": None,
+            "texmap_bump_on": True, "texmap_bump_multiplier": 30.0}
+    return {"name": name, "class": "VRayMtl", "objects": ["Box"], "props": {**base, **props}, "subs": []}
+
+
+def test_vray_glossiness_map_at_35_percent_mixes_with_the_inverted_value():
+    [r] = report_all([vray(texmap_reflectionGlossiness=bmp("C:/t/g.png"), texmap_reflectionGlossiness_multiplier=35.0)],
+                     [])
+    rec = r["slots"]["roughness"]
+    assert rec["invert"] is True and rec["mix"] == {"amount": 0.35, "value": pytest.approx(0.2)}
+    assert r["slots"]["base_color"] == {"kind": "value", "value": [0.5, 0.5, 0.5]}
+
+
+def test_vray_bump_multiplier_is_the_strength():
+    nm = {"class": "VRayNormalMap", "file": None, "exists": True, "uv": 1, "children": [],
+          "props": {"normal_map": bmp("C:/t/n.png"), "flip_green": False, "flip_red": False,
+                    "swap_red_and_green": False, "normal_map_multiplier": 0.5, "bump_map": None,
+                    "map_rotation": 0.0, "apply_gamma": False}}
+    [r] = report_all([vray(texmap_bump=nm, texmap_bump_multiplier=80.0)], [])
+    assert r["slots"]["normal"]["strength"] == pytest.approx(0.4) and "bump" not in r["slots"]["normal"]
+    [r] = report_all([vray(texmap_bump=bmp("C:/t/h.png"), texmap_bump_multiplier=-10.0)], [])
+    assert r["slots"]["normal"]["bump"] is True and r["slots"]["normal"]["strength"] == pytest.approx(-0.1)
+
+
+def test_vray_light_material_is_emission():
+    lm = {"name": "Screen", "class": "VRayLightMtl", "objects": ["TV"], "subs": [],
+          "props": {"color": [1.0, 1.0, 1.0], "multiplier": 2.5, "texmap": bmp("C:/t/tv.png"), "texmap_on": True,
+                    "twoSided": False, "compensate_exposure": False, "opacity_texmap": None}}
+    [r] = report_all([lm], [])
+    assert r["slots"]["emission"]["file"] == "C:/t/tv.png" and r["emission_strength"] == 2.5
+
+
+def test_vray_blend_material_takes_its_base_and_reports_coats():
+    coat = mat(name="Coat")
+    blend = Obj("VRayBlendMtl", "material", name="Blend", baseMtl=mat(name="Base"),
+                coatMtl=[coat, None, None], coatMtl_enable=[True, True, True])
+    [r] = Bridge(ExportRt([node("Wall", blend)])).handle("materials", {})["materials"]
+    assert r["name"] == "Blend" and r["class"] == "VRayBlendMtl"
+    assert "1 coat material(s) of VRayBlendMtl not transferred, only its base material" in r["problems"]
+
+
+def test_colorspace_comes_from_what_max_measures():
+    # decode = Max's value for a grey-128 test image / 128: 1 means Max uses the bytes as they are
+    raw = dict(bmp("C:/t/d.png"), decode=1.0, gamma=2.2)
+    srgb = dict(bmp("C:/t/d.png"), decode=0.43, gamma=1.0)
+    odd = dict(bmp("C:/t/d.png"), decode=0.7)
+    [r] = report_all([phys("A", base_color_map=raw, roughness_map=srgb, metalness_map=odd)], [])
+    assert r["slots"]["base_color"]["colorspace"] == "Non-Color"
+    assert r["slots"]["roughness"]["colorspace"] == "sRGB"
+    assert r["slots"]["metallic"]["kind"] == "bake"
+
+
+def test_baked_maps_carry_the_measured_colorspace():
+    [r] = report_all([phys("A", base_color_map=tree("Color_Correction", bmp("C:/t/d.png")))], [])
+    man = build_manifest([r], [], {("A", "base_color"): "A_base_color.png"}, "tex", bake_colorspace="Non-Color")
+    assert man["materials"]["A"]["base_color"]["colorspace"] == "Non-Color"
+
+
+# ---------- measuring how Max reads and writes colours ----------
+from plugins.max.bridge.dccmcp_max.commands import png_first_red  # noqa: E402
+
+
+def grey_png(path, value, rgba=False):
+    import struct
+    import zlib
+    def chunk(t, data):
+        return struct.pack(">I", len(data)) + t + data + struct.pack(">I", zlib.crc32(t + data) & 0xffffffff)
+    px = bytes([value, value, value] + ([255] if rgba else [])) * 2
+    raw = b"".join(b"\x01" + px[:len(px) // 2] + bytes(len(px) // 2) for _ in range(2))  # filter Sub on each row
+    hdr = struct.pack(">IIBBBBB", 2, 2, 8, 6 if rgba else 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", hdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def test_png_first_red_reads_the_first_pixel(tmp_path):
+    grey_png(tmp_path / "a.png", 186)
+    grey_png(tmp_path / "b.png", 128, rgba=True)
+    assert png_first_red(tmp_path / "a.png") == 186 and png_first_red(tmp_path / "b.png") == 128
+    (tmp_path / "c.png").write_bytes(b"not a png")
+    assert png_first_red(tmp_path / "c.png") is None
+
+
+class MeasureRt(ExportRt):
+    """renderMap of the grey-128 test image returns `seen`; a baked grey-128 swatch is written as `written`."""
+    def __init__(self, objects, seen, written):
+        super().__init__(objects)
+        self.seen, self.written = seen, written
+        self.Point2 = lambda x, y: types.SimpleNamespace(x=x, y=y)
+        self.color = lambda r, g, b: Color(r, g, b)
+    def Bitmaptexture(self, filename=None): return Obj("Bitmaptexture", "textureMap", filename=filename)
+    def Checker(self): return Obj("Checker", "textureMap")
+    def bitmap(self, w, h, hdr=False): return types.SimpleNamespace(v=None)
+    def renderMap(self, m, size=None, fileName=None, into=None, display=True):
+        if fileName:
+            grey_png(Path(fileName), self.written)
+            return "bm"
+        into.v = self.seen
+        return into
+    def getPixels(self, bm, p, n): return [Color(bm.v, bm.v, bm.v)]
+    def save(self, bm): return True
+    def close(self, bm): pass
+
+
+def test_unmanaged_max_reads_images_raw_and_writes_bakes_raw(tmp_path):
+    tex = tmp_path / "d.png"
+    tex.write_bytes(b"png")
+    cc = Obj("Color_Correction", "textureMap", map=bitmap(str(tex)))
+    rt = MeasureRt([node("A", mat(name="W", base_color_map=bitmap(str(tex)), roughness_map=cc))], seen=128.0,
+                   written=128)
+    args = export_args(tmp_path)
+    Bridge(rt).handle("export_pbr", args)
+    w = json.loads(Path(args["json_path"]).read_text(encoding="utf-8"))["materials"]["W"]
+    assert w["base_color"]["colorspace"] == "Non-Color" and w["roughness"]["colorspace"] == "Non-Color"
+
+
+def test_gamma_max_reads_images_as_srgb_and_writes_bakes_srgb(tmp_path):
+    tex = tmp_path / "d.png"
+    tex.write_bytes(b"png")
+    cc = Obj("Color_Correction", "textureMap", map=bitmap(str(tex)))
+    rt = MeasureRt([node("A", mat(name="W", base_color_map=bitmap(str(tex)), roughness_map=cc))], seen=55.4,
+                   written=186)
+    args = export_args(tmp_path)
+    Bridge(rt).handle("export_pbr", args)
+    w = json.loads(Path(args["json_path"]).read_text(encoding="utf-8"))["materials"]["W"]
+    assert w["base_color"]["colorspace"] == "sRGB" and w["roughness"]["colorspace"] == "sRGB"
+
+
+# ---------- user's rules: cameras with modifiers stay out; a normal map wins over a height bump ----------
+def test_camera_modifiers_are_dropped_the_camera_is_kept(tmp_path):
+    corrected = camera("Cam_Corrected")
+    corrected.modifiers = [types.SimpleNamespace(name="Camera Correction")]
+    rt = ExportRt([node("A"), camera("Cam_Plain"), corrected])
+    rt.units = types.SimpleNamespace(SystemType=Name("millimeters"), SystemScale=1.0)
+    rt.renderWidth, rt.renderHeight, rt.renderPixelAspect = 800, 600, 1.0
+    rt.viewport = types.SimpleNamespace(getCamera=lambda: corrected)
+    args = export_args(tmp_path)
+    r = Bridge(rt).handle("export_pbr", args)
+    man = json.loads(Path(args["json_path"]).read_text(encoding="utf-8"))
+    assert [c["name"] for c in man["cameras"]] == ["Cam_Plain", "Cam_Corrected"]
+    assert man["render"]["camera"] == "Cam_Corrected" and r["scene_skipped"] == []
+
+
+def test_normal_map_inside_a_mix_wins_over_the_height_map():
+    nb = {"class": "Normal_Bump", "file": None, "exists": True, "uv": 1, "children": [bmp("C:/t/n.png")],
+          "props": {"normal_map": bmp("C:/t/n.png"), "flipgreen": False, "bump_map": bmp("C:/t/h.png")}}
+    mix = tree("Mix", bmp("C:/t/h2.png"), nb)
+    [r] = report_all([phys("A", bump_map=mix)], [])
+    rec = r["slots"]["normal"]
+    assert rec["file"] == "C:/t/n.png" and "bump" not in rec and rec["max_flip_green"] is False
+    assert not [p for p in r["problems"] if p.startswith("normal:") and p != "normal: none"]
+
+
+def test_height_map_alone_stays_a_bump():
+    [r] = report_all([phys("A", bump_map=bmp("C:/t/h.png"))], [])
+    assert r["slots"]["normal"]["bump"] is True
+
+
+def test_normal_wrapper_without_an_image_does_not_count():
+    empty = {"class": "VRayNormalMap", "file": None, "exists": True, "uv": 1, "children": [],
+             "props": {"normal_map": dict(bmp(""), exists=False, file=""), "flip_green": False}}
+    mix = tree("Mix", bmp("C:/t/h.png"), empty)
+    [r] = report_all([phys("A", bump_map=mix)], [])
+    assert r["slots"]["normal"]["kind"] != "missing"

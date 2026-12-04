@@ -62,8 +62,13 @@ def node_plan(entry, tex_dir):
         default = "sRGB" if slot in ("base_color", "emission") else "Non-Color"
         plan[socket] = {"image": str(Path(tex_dir) / rec["file"]), "colorspace": rec.get("colorspace") or default,
                         "invert": bool(rec.get("invert")), "normal": normal, "bump": bump,
-                        "flip_green": normal and bool(rec.get("max_flip_green")) != MAX_NORMAL_DIRECTX,
+                        # a normal map made here from a height map is already in Blender's convention
+                        "flip_green": normal and not rec.get("generated")
+                        and bool(rec.get("max_flip_green")) != MAX_NORMAL_DIRECTX,
                         "uv": rec.get("uv", 1)}
+        for k in ("mix", "strength"):  # map amount below 100%; bump / normal strength
+            if k in rec:
+                plan[socket][k] = rec[k]
     return plan
 
 
@@ -98,6 +103,8 @@ def compare(name, actual, expected):
             out.append(f"{where}: expected Normal Map node {want['normal']}, got {bool(got.get('normal'))}")
         if bool(got.get("bump")) != bool(want.get("bump")):
             out.append(f"{where}: expected Bump node {bool(want.get('bump'))}, got {bool(got.get('bump'))}")
+        if "mix" in want and not _same_value(got.get("mix", 1.0), want["mix"]["amount"]):
+            out.append(f"{where}: expected map amount {want['mix']['amount']}, got {got.get('mix', 1.0)}")
     return out
 
 
@@ -221,10 +228,15 @@ def build_material(mat, plan, uv_names):
             inv = nt.nodes.new("ShaderNodeInvert")
             nt.links.new(src, inv.inputs["Color"])
             src = inv.outputs["Color"]
-        if spec.get("bump"):
-            bump = nt.nodes.new("ShaderNodeBump")
-            nt.links.new(src, bump.inputs["Height"])
-            src = bump.outputs["Normal"]
+        if spec.get("mix"):  # Max: amount * map + (1 - amount) * value
+            mix = nt.nodes.new("ShaderNodeMix")
+            mix.data_type = "RGBA"
+            mix.inputs["Factor"].default_value = spec["mix"]["amount"]
+            a = next(i for i in mix.inputs if i.name == "A" and i.type == "RGBA")
+            v = spec["mix"]["value"]
+            a.default_value = (*v[:3], 1.0) if isinstance(v, list) else (v, v, v, 1.0)
+            nt.links.new(src, next(i for i in mix.inputs if i.name == "B" and i.type == "RGBA"))
+            src = next(o for o in mix.outputs if o.type == "RGBA")
         if spec["normal"]:
             if spec["flip_green"]:  # G -> 1 - G
                 sep, comb = nt.nodes.new("ShaderNodeSeparateColor"), nt.nodes.new("ShaderNodeCombineColor")
@@ -238,6 +250,8 @@ def build_material(mat, plan, uv_names):
                 src = comb.outputs["Color"]
             nm = nt.nodes.new("ShaderNodeNormalMap")
             nm.space = "TANGENT"
+            if "strength" in spec:
+                nm.inputs["Strength"].default_value = spec["strength"]
             if uv:
                 nm.uv_map = uv
             nt.links.new(src, nm.inputs["Color"])
@@ -248,6 +262,9 @@ def build_material(mat, plan, uv_names):
 def _upstream(node):
     """The node feeding an Invert / Normal Map / G-flip on the way to the image."""
     sock = {"COMBINE_COLOR": "Red", "MATH": 1, "BUMP": "Height"}.get(node.type, "Color")
+    if node.type == "MIX":  # map amount: the image comes in on B
+        inp = next(i for i in node.inputs if i.name == "B" and i.type == "RGBA")
+        return inp.links[0].from_node if inp.is_linked else None
     if node.type == "COMBINE_COLOR":
         node = node.inputs["Red"].links[0].from_node if node.inputs["Red"].is_linked else None
         sock = "Color"
@@ -270,18 +287,79 @@ def read_material(mat):
             out[socket] = None if socket == "Normal" else {
                 "value": [round(c, 6) for c in v[:3]] if socket in COLOR_SOCKETS else round(float(v), 6)}
             continue
-        node, invert, normal, bump = inp.links[0].from_node, False, False, False
+        node, invert, normal, bump, mix = inp.links[0].from_node, False, False, False, None
         while node is not None and node.type != "TEX_IMAGE":
             invert |= node.type == "INVERT"
             normal |= node.type == "NORMAL_MAP"
             bump |= node.type == "BUMP"
-            node = (_upstream(node) if node.type in ("INVERT", "NORMAL_MAP", "COMBINE_COLOR", "SEPARATE_COLOR", "BUMP")
-                    else None)
+            if node.type == "MIX":
+                mix = round(node.inputs["Factor"].default_value, 6)
+            node = (_upstream(node) if node.type in ("INVERT", "NORMAL_MAP", "COMBINE_COLOR", "SEPARATE_COLOR", "BUMP",
+                                                     "MIX") else None)
         image = node.image if node is not None else None
         out[socket] = {"image": bpy.path.abspath(image.filepath) if image else None,
                        "colorspace": image.colorspace_settings.name if image else None,
-                       "invert": invert, "normal": normal, "bump": bump}
+                       "invert": invert, "normal": normal, "bump": bump, **({"mix": mix} if mix is not None else {})}
     return out
+
+
+def height_to_normal(src, dst, invert=False):
+    """A tangent-space normal map (OpenGL, Blender's convention) from a height map, tiling at the edges.
+    shortcut: the slope scale is a convention: the 99th-percentile slope becomes 45 degrees; the material's
+    Normal Map Strength (from the manifest) sets the look and stays editable."""
+    import numpy as np
+    img = bpy.data.images.load(str(src), check_existing=False)
+    img.colorspace_settings.name = "Non-Color"  # a height map is data
+    (w, h), channels = img.size, img.channels
+    px = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, channels)
+    bpy.data.images.remove(img)
+    height = px[..., :3].mean(axis=2) if channels >= 3 else px[..., 0]
+    if invert:
+        height = -height
+    dx = (np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)) / 2  # rows run bottom-up: +V is up
+    dy = (np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)) / 2
+    k = 1.0 / max(float(np.percentile(np.hypot(dx, dy), 99)), 1e-6)
+    n = np.dstack([-dx * k, -dy * k, np.ones_like(height)])
+    n /= np.linalg.norm(n, axis=2, keepdims=True)
+    rgba = np.dstack([n * 0.5 + 0.5, np.ones_like(height)]).astype(np.float32)
+    out = bpy.data.images.new(Path(dst).stem, w, h, alpha=False)
+    out.colorspace_settings.name = "Non-Color"
+    out.pixels.foreach_set(rgba.ravel())
+    out.filepath_raw = str(dst)
+    out.file_format = "PNG"
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    out.save()
+    bpy.data.images.remove(out)
+
+
+def normals_from_heights(manifest, root, output):
+    """The user's rule: no bump in Blender. Every height map in a normal slot becomes a normal map, written next to
+    the .blend (<blend>_tex/); the manifest entry is rewritten to point at it."""
+    made = {}
+    for entry in manifest["materials"].values():
+        rec = entry.get("normal")
+        if not rec or not rec.get("bump") or "file" not in rec:
+            continue
+        src = Path(root) / manifest["tex_dir"] / rec["file"]
+        invert = rec.get("strength", 1.0) < 0
+        key = (str(src), invert)
+        if key not in made:
+            # the export names it <material>_normal already; _inv when the height had to be inverted
+            dst = Path(output).with_name(Path(output).stem + "_tex") / f"{src.stem}{'_inv' * invert}.png"
+            height_to_normal(src, dst, invert)
+            made[key] = str(dst)
+        new = {k: v for k, v in rec.items() if k != "bump"}
+        new.update(file=made[key], colorspace="Non-Color", generated=True)
+        if "strength" in new:
+            new["strength"] = abs(new["strength"])
+        entry["normal"] = new
+    return len(made)
+
+
+def empty_slot_of(name, multis):
+    """True for the FBX's '<multi> Slot #<id>' stand-in (Blender adds .001... when several objects carry one)."""
+    m = re.fullmatch(r"(.*) Slot #\d+(\.\d{3})?", name)
+    return bool(m) and m.group(1) in multis
 
 
 def import_pbr(manifest_path, output):
@@ -291,6 +369,7 @@ def import_pbr(manifest_path, output):
         raise Refused(f"{Path(manifest_path).name} is not a manifest from max.export_pbr (contract 1)")
     root = Path(manifest_path).parent
     bpy.ops.wm.read_factory_settings(use_empty=True)
+    normals_from_heights(manifest, root, output)
     scene = bpy.context.scene
     known, warnings, keep, real = set(manifest["materials"]), set(), {}, {}
     multis, empty_slots = set(manifest.get("multis", [])), set()
@@ -304,7 +383,8 @@ def import_pbr(manifest_path, output):
     for n, part in enumerate(manifest["parts"]):
         park(n)
         before = set(bpy.data.objects)
-        op("import_scene.fbx")(filepath=str(root / part["fbx"]))
+        # custom properties off: Max object user properties can trip the importer (an assert on their type)
+        op("import_scene.fbx")(filepath=str(root / part["fbx"]), use_custom_props=False)
         coll = bpy.data.collections.new(Path(part["fbx"]).stem)
         scene.collection.children.link(coll)
         for ob in set(bpy.data.objects) - before:
@@ -315,8 +395,7 @@ def import_pbr(manifest_path, output):
                 m = slot.material
                 if m is None or m in real:
                     continue
-                slot_of = re.fullmatch(r"(.*) Slot #\d+", m.name)
-                if m.name not in known and slot_of and slot_of.group(1) in multis:
+                if m.name not in known and empty_slot_of(m.name, multis):
                     empty_slots.add(m.name)  # the FBX's stand-in for faces whose ID has no sub-material in Max
                 elif m.name not in known:
                     warnings.add(f"material {m.name} is not in the manifest")

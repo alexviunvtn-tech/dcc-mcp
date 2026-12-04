@@ -26,13 +26,16 @@ NORMAL_WRAPPERS = {"Normal_Bump": ("normal_map", "flipgreen"), "VRayNormalMap": 
 # constant-colour maps: map class -> (colour property, multiplier property); they become plain values
 CONST_MAPS = {"CoronaColor": ("color", "multiplier")}
 # map class -> property with its UV channel (Bitmaptexture keeps it in coords.mapChannel, read by the bridge)
-UV_PROPS = {"CoronaBitmap": "uvwChannel"}
+UV_PROPS = {"CoronaBitmap": "uvwChannel", "VRayBitmap": "mapChannel"}
 # normal-wrapper switches the manifest does not carry: a warning, not a silent change
-NORMAL_UNSUPPORTED = ("flipred", "flip_red", "swap_rg", "swap_red_and_green", "swapRedGreen")
+# (a wrapper's extra height map, bump_map, is dropped on purpose: the user's rule, a normal map wins over a bump)
+NORMAL_UNSUPPORTED = ("flipred", "flip_red", "swap_rg", "swap_red_and_green", "swapRedGreen", "map_rotation", "apply_gamma")
+# normal-wrapper class -> its own strength multiplier (1.0 = full)
+NORMAL_STRENGTH = {"VRayNormalMap": "normal_map_multiplier"}
 MULTI = "Multimaterial"
 # wrapper materials: class -> the property with the material that transfers (the user's choice: the base of a
 # layered material, the one a ray switch shows the camera); the rest is reported. Read in 3ds Max 2026 + Corona 14.
-LAYERED = {"CoronaLayeredMtl": "baseMtl", "CoronaRaySwitchMtl": "directMtl"}
+LAYERED = {"CoronaLayeredMtl": "baseMtl", "CoronaRaySwitchMtl": "directMtl", "VRayBlendMtl": "baseMtl"}
 
 
 @dataclass(frozen=True)
@@ -48,14 +51,17 @@ class SlotRule:
     alt: str | None = None        # second map property, read when the first is empty
     direct_normal: bool = False   # a plain bitmap in `map` is a normal map (not a height map)
     flip: str | None = None       # "flip green" switch of a direct normal map
-    amount: str | None = None     # map strength in % (Corona); below 100 the map is mixed with the value
+    amount: str | None = None     # map strength in %; below 100 the map is mixed with the value
+    strength: str | None = None   # bump/normal strength in % (V-Ray's bump multiplier); negative inverts
 
 
 # emissive materials: class -> (strength property, {property: value that is transferred}); other values warn.
 # CoronaLightMtl property names read in 3ds Max 2026 + Corona 14; intensity is W/(sr.m2) = Blender's
 # Emission Strength (both 'image' units: radiance 1 renders as 1)
 EMISSIVE = {"CoronaLightMtl": ("intensity", {"emitLight": True, "twosidedEmission": False, "directionality": 0.0,
-                                             "opacityTexmap": None})}
+                                             "opacityTexmap": None}),
+            # V-Ray docs: colour (or texmap) x multiplier; units taken to match Corona's image units, not measured
+            "VRayLightMtl": ("multiplier", {"twoSided": False, "compensate_exposure": False, "opacity_texmap": None})}
 EMISSIVE_NOTES = {"emitLight": "emitLight off not transferred: in Blender the surface still lights the scene"}
 
 TABLE: dict[str, dict[str, SlotRule]] = {
@@ -69,13 +75,17 @@ TABLE: dict[str, dict[str, SlotRule]] = {
         "metallic": SlotRule("metalness_map", "metalness"),
         "normal": SlotRule("bump_map"),
     },
-    "VRayMtl": {
-        "base_color": SlotRule("texmap_diffuse", "diffuse"),
+    "VRayMtl": {  # read in 3ds Max 2026 + V-Ray 7.50.02
+        "base_color": SlotRule("texmap_diffuse", "Diffuse", amount="texmap_diffuse_multiplier"),
         "roughness": SlotRule("texmap_reflectionGlossiness", "reflection_glossiness",
-                              invert="brdf_useRoughness", invert_if=False),
-        "metallic": SlotRule("texmap_metalness", "reflection_metalness"),
-        "normal": SlotRule("texmap_bump"),
+                              invert="brdf_useRoughness", invert_if=False,
+                              amount="texmap_reflectionGlossiness_multiplier"),
+        "metallic": SlotRule("texmap_metalness", "reflection_metalness", amount="texmap_metalness_multiplier"),
+        "normal": SlotRule("texmap_bump", strength="texmap_bump_multiplier"),
     },
+    "VRayLightMtl": {"base_color": SlotRule(default=[0.0, 0.0, 0.0]), "roughness": SlotRule(default=1.0),
+                     "metallic": SlotRule(default=0.0), "normal": SlotRule(),
+                     "emission": SlotRule(map="texmap", value="color", on="texmap_on")},
     "Standardmaterial": {  # these properties are readable but not in getPropNames: the bridge asks for them
         "base_color": SlotRule("diffuseMap", "diffuse", on="diffuseMapEnable"),
         "roughness": SlotRule("glossinessMap", "glossiness", always_invert=True, scale=0.01,
@@ -111,15 +121,20 @@ SOFT = {"none"}
 
 
 # 2D maps renderMap can turn into a texture: the result depends on UV only, not on geometry or the view
-BAKE_2D = {"Bitmaptexture", "CoronaBitmap", "Color_Correction", "CoronaColorCorrect", "CoronaMix", "Mix",
+BAKE_2D = {"Bitmaptexture", "CoronaBitmap", "VRayBitmap", "Color_Correction", "CoronaColorCorrect", "CoronaMix", "Mix",
            "CompositeTexturemap", "RGB_Multiply", "output", "Checker", "Gradient", "Gradient_Ramp", "Bricks",
            "CoronaColor"}
 
 
 def _colorspace(m: dict, linear: bool = False) -> str | None:
-    """How Max reads the file: gamma 2.2 or automatic (-1) -> sRGB, 1.0 -> Non-Color, anything else: None."""
+    """How Max reads the file. Measured when the bridge could ("decode": Max's value for a grey-128 test image
+    with this map's settings, / 128): 1 -> the bytes as they are (Non-Color), 0.43 -> sRGB, else None (bake).
+    Otherwise from the gamma: 2.2 or automatic (-1) -> sRGB, 1.0 -> Non-Color."""
     if linear:
         return "Non-Color"
+    d = m.get("decode")
+    if d is not None:
+        return "Non-Color" if abs(d - 1.0) < 0.03 else "sRGB" if abs(d - 0.43) < 0.03 else None
     g = m.get("gamma")
     if g is None or g < 0 or abs(g - 2.2) < 0.05:
         return "sRGB"
@@ -183,6 +198,8 @@ def _normal_rec(m: dict, source: str, direct: bool = False, flip: bool = False) 
         rec, more = _map_rec(inner, False, "normal", source, linear=bool(m["props"].get("addGamma")))
         if rec["kind"] in ("file", "bake"):
             rec["max_flip_green"] = bool(m["props"].get(flip_prop, False))
+            if m["class"] in NORMAL_STRENGTH:
+                rec["strength"] = float(m["props"].get(NORMAL_STRENGTH[m["class"]], 1.0))
             if rec["kind"] == "bake":
                 rec["inner"] = map_prop
         return rec, notes + more
@@ -205,29 +222,56 @@ def _slot(name: str, rule: SlotRule, props: dict) -> tuple[dict, list[str]]:
     invert = rule.always_invert or (rule.invert is not None and bool(props.get(rule.invert)) == rule.invert_if)
     if m:
         notes = []
-        amount = props.get(rule.amount) if rule.amount else None
-        if isinstance(amount, (int, float)) and abs(amount - 100.0) > 1e-6:
-            notes.append(f"{name}: map amount {amount:g}% (mixed with the value) not transferred")
         if name == "normal":
             flip = bool(props.get(rule.flip)) if rule.flip else False
-            rec, more = _normal_rec(m, source, direct, flip)
+            # the user's rule: a normal map anywhere in the slot wins; height maps beside it are dropped
+            wrapped = None if m["class"] in NORMAL_WRAPPERS else next(
+                ((n, p) for n, p in _walk(m) if n["class"] in NORMAL_WRAPPERS and _has_image(n)), None)
+            if wrapped:
+                rec, more = _normal_rec(wrapped[0], source, direct, flip)
+                if rec["kind"] == "bake":
+                    rec["pre"] = wrapped[1]
+            else:
+                rec, more = _normal_rec(m, source, direct, flip)
+            mult = props.get(rule.strength) if rule.strength else None
+            if rec["kind"] in ("file", "bake") and isinstance(mult, (int, float)):
+                # shortcut: V-Ray's % taken as Blender's Normal Map / Bump strength; a height bump's scale may differ
+                rec["strength"] = round(rec.get("strength", 1.0) * mult / 100.0, 6)
         else:
             rec, more = _map_rec(m, invert, name, source)
+        amount = props.get(rule.amount) if rule.amount else None
+        if isinstance(amount, (int, float)) and abs(amount - 100.0) > 1e-6:
+            if rec["kind"] in ("file", "bake") and rule.value:  # Max: amount * map + (1 - amount) * value
+                rec["mix"] = {"amount": round(amount / 100.0, 6), "value": _plain(rule, props, invert)}
+            else:
+                notes.append(f"{name}: map amount {amount:g}% (mixed with the value) not transferred")
         return rec, notes + more
     if name == "normal":
         return {"kind": "none"}, []
+    return {"kind": "value", "value": _plain(rule, props, invert)}, []
+
+
+def _has_image(wrapper: dict) -> bool:
+    """A normal-map wrapper whose normal map holds a file that is on disk."""
+    inner = wrapper["props"].get(NORMAL_WRAPPERS[wrapper["class"]][0])
+    return bool(inner) and any(n["class"] in FILE_PROPS and n.get("file") and n.get("exists") for n, _ in _walk(inner))
+
+
+def _plain(rule: SlotRule, props: dict, invert: bool):
+    """The slot's value without a map (inverted and scaled like the map would be)."""
     if rule.value is None:
-        return {"kind": "value", "value": rule.default}, []
+        return rule.default
     v = props[rule.value]
     if isinstance(v, (int, float)):
         v = v * rule.scale
         v = round(1.0 - v, 6) if invert else v
-    return {"kind": "value", "value": v}, []
+    return v
 
 
 def table_props(rule: SlotRule) -> list[str]:
     """Properties a rule reads; the bridge asks Max for each even if getPropNames does not list it."""
-    return [p for p in (rule.map, rule.value, rule.invert, rule.on, rule.alt, rule.flip, rule.amount) if p]
+    return [p for p in (rule.map, rule.value, rule.invert, rule.on, rule.alt, rule.flip, rule.amount, rule.strength)
+            if p]
 
 
 def _report(snap: dict, parent: str | None) -> dict:
@@ -342,7 +386,7 @@ def unique_names(names: list[str]) -> dict[str, str]:
 
 
 def build_manifest(reports: list[dict], parts: list[dict], tex_files: dict[tuple[str, str], str],
-                   tex_dir: str) -> dict:
+                   tex_dir: str, bake_colorspace: str = "sRGB") -> dict:
     """The file blender.import_pbr reads. Slots that cannot transfer are left out."""
     materials = {}
     names = [r["name"] for r in reports]
@@ -354,12 +398,12 @@ def build_manifest(reports: list[dict], parts: list[dict], tex_files: dict[tuple
             if rec["kind"] == "value":
                 entry[slot] = {"value": rec["value"]}
             elif rec["kind"] in ("file", "bake") and (rep["name"], slot) in tex_files:
-                # renderMap writes with output gamma 2.2: a baked file is always read back as sRGB
-                e = {"file": tex_files[(rep["name"], slot)], "uv": rec["uv"],
-                     "colorspace": rec.get("colorspace") or "sRGB"}
+                # a baked file is read back the way renderMap wrote it (measured per export by the bridge)
+                cs = bake_colorspace if rec["kind"] == "bake" else rec.get("colorspace") or "sRGB"
+                e = {"file": tex_files[(rep["name"], slot)], "uv": rec["uv"], "colorspace": cs}
                 if rec["invert"]:
                     e["invert"] = True
-                for k in ("max_flip_green", "bump"):
+                for k in ("max_flip_green", "bump", "mix", "strength"):
                     if k in rec:
                         e[k] = rec[k]
                 entry[slot] = e
