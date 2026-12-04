@@ -19,7 +19,8 @@ SPEC = OpSpec(
              "(.json, the asset's newest version) for blender.import_pbr. Refuses if max.materials would fail, "
              "unless allow_partial: true (then those slots are skipped and listed). rename_duplicates: true renames duplicate "
              "material and object names (Name_2...) during the export and restores them afterwards. "
-             "Lights go into the manifest (CoronaLight: sphere, rectangle, disk), and a CoronaSky environment as a "
+             "Lights go into the manifest (CoronaLight: sphere, rectangle, disk; VRayLight: plane, sphere, disc; "
+             "VRaySun as a sun lamp, strength estimated), and a CoronaSky or VRaySky environment as a "
              "zenith / horizon / ground gradient measured from Max; cameras (horizontal FOV, clipping), the render size and "
              "the active camera (the camera viewport's, else the first); particle emitters and light targets are not "
              "exported. Baked maps are cached per asset (bake_cache): an unchanged map is not baked again."),

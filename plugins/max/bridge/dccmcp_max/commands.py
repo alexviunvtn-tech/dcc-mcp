@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import shutil
 import struct
@@ -292,8 +293,8 @@ class Bridge:
                 groups.append([n.material, [n.name]])
         return slots.report_all([self._material(m, objs) for m, objs in groups], no_material)
 
-    def _nodes_to_recs(self, superclass: str, to_rec) -> tuple[list[dict], list[str], list]:
-        """Lights or cameras: (records, warnings, nodes that made a record)."""
+    def _nodes_to_recs(self, superclass: str, to_rec, extra=None) -> tuple[list[dict], list[str], list]:
+        """Lights or cameras: (records, warnings, nodes that made a record); extra(node) adds measured props."""
         nodes = [n for n in self.rt.objects if self._super(n) == superclass]
         if not nodes:
             return [], [], []
@@ -302,7 +303,8 @@ class Bridge:
         for n in nodes:
             tm = n.transform
             rows = [[float(r.x), float(r.y), float(r.z)] for r in (tm.row1, tm.row2, tm.row3, tm.row4)]
-            rec, w = to_rec(str(n.name), self._cls(n), self._props(n, 0), rows, m)
+            props = {**self._props(n, 0), **(extra(n) if extra else {})}
+            rec, w = to_rec(str(n.name), self._cls(n), props, rows, m)
             warns += w
             if rec is not None:
                 recs.append(rec)
@@ -310,8 +312,27 @@ class Bridge:
         return recs, warns, kept
 
     def _lights(self) -> tuple[list[dict], list[str]]:
-        recs, warns, _ = self._nodes_to_recs("light", lights.light_rec)
+        def sun_sky(n):  # the sky this sun makes, for an estimate of the sun's own strength
+            if self._cls(n) != "VRaySun":
+                return {}
+            sky = self.rt.VRaySky()
+            sky.manual_sun_node, sky.sun_node = True, n
+            return {"sky_irradiance": lights.sky_irradiance(self._probe_env(sky))}
+
+        recs, warns, _ = self._nodes_to_recs("light", lights.light_rec, sun_sky)
         return recs, warns
+
+    def _probe_env(self, env, n: int = 33) -> list:
+        """renderMap of an environment map into an HDR bitmap: float pixels, no clipping, 255 = 1.0."""
+        bm = self.rt.renderMap(env, into=self.rt.bitmap(n, n, hdr=True), display=False)
+        try:
+            grid = []
+            for y in range(n):
+                px = self.rt.getPixels(bm, self.rt.Point2(0, y), n)
+                grid.append([[float(px[i].r), float(px[i].g), float(px[i].b)] for i in range(n)])
+        finally:
+            self.rt.close(bm)
+        return grid
 
     def _cameras(self) -> tuple[list[dict], dict | None, list[str]]:
         # the user's rule: every camera goes over, its modifiers (Camera Correction...) are dropped without a word
@@ -329,20 +350,27 @@ class Bridge:
         if env is None:
             return None, []
         cls = self._cls(env)
+        if cls == "VRaySky":
+            return self._vray_sky(env), []
         if cls != "CoronaSky":
             return None, [f"environment {cls} not transferred"]
-        n = 33
-        bm = self.rt.renderMap(env, into=self.rt.bitmap(n, n, hdr=True), display=False)  # float pixels, no clipping
-        try:
-            grid = []
-            for y in range(n):
-                px = self.rt.getPixels(bm, self.rt.Point2(0, y), n)
-                grid.append([[float(px[i].r), float(px[i].g), float(px[i].b)] for i in range(n)])
-        finally:
-            self.rt.close(bm)
+        grid = self._probe_env(env)
         warns = [f"environment CoronaSky: the sun's direction is averaged away, {o.name} not transferred"
                  for o in self.rt.objects if self._cls(o) == "CoronaSun"]
         return lights.sky_from_probe(grid, float(env.HorizonBlur)), warns
+
+    def _vray_sky(self, env) -> dict:
+        # an unlinked VRaySky follows the scene's VRaySun only at render time; renderMap needs the link (measured)
+        keep = (env.manual_sun_node, env.sun_node)
+        sun = next((o for o in self.rt.objects if self._cls(o) == "VRaySun"), None)
+        try:
+            if not keep[0] and sun is not None:
+                env.manual_sun_node, env.sun_node = True, sun
+            grid = self._probe_env(env)
+        finally:
+            env.manual_sun_node, env.sun_node = keep
+        # blend_angle (radians) below the horizon -> the gradient's band of 0.25 * blur in sin(elevation)
+        return lights.sky_from_probe(grid, 4 * math.sin(float(env.blend_angle)), layout="latlong")
 
     # --- commands ---
     def cmd_ping(self):

@@ -509,6 +509,8 @@ def add_lights(scene, lights):
         if rec["type"] == "AREA":
             data.shape = rec["shape"]
             data.size, data.size_y = rec["size"]
+        elif rec["type"] == "SUN":
+            data.angle = rec["angle"]  # power is the sun's strength, W/m2
         else:
             data.shadow_soft_size = rec["radius"]
         data.energy, data.color = rec["power"], rec["color"]

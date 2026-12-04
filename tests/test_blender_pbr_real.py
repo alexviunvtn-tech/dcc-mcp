@@ -166,9 +166,11 @@ def test_lights_go_to_a_lights_collection(exported):
          "color": [1.0, 0.5, 0.25], "visible": {"camera": True, "glossy": True, "transmission": False},
          "matrix": move},
         {"name": "Bulb", "type": "POINT", "radius": 0.005, "power": 0.1, "on": False, "color": [1, 1, 1],
-         "visible": {"camera": False, "glossy": True, "transmission": True}, "matrix": move}]
+         "visible": {"camera": False, "glossy": True, "transmission": True}, "matrix": move},
+        {"name": "Sun", "type": "SUN", "angle": 0.01, "power": 250.0, "on": True, "color": [1, 0.9, 0.8],
+         "visible": {"camera": True, "glossy": True, "transmission": True}, "matrix": move}]
     manifest.write_text(json.dumps(man), encoding="utf-8")
-    assert runner.import_pbr(str(manifest), str(out))["lights"] == 2
+    assert runner.import_pbr(str(manifest), str(out))["lights"] == 3
     coll = bpy.data.collections["Lights"]
     assert coll.name in [c.name for c in bpy.context.scene.collection.children]
     strip, bulb = coll.objects["Strip"], coll.objects["Bulb"]
@@ -179,6 +181,8 @@ def test_lights_go_to_a_lights_collection(exported):
     assert (strip.visible_camera, strip.visible_glossy, strip.visible_transmission) == (True, True, False)
     assert bulb.data.type == "POINT" and round(bulb.data.shadow_soft_size, 4) == 0.005
     assert bulb.hide_render and not bulb.visible_camera
+    sun = coll.objects["Sun"]
+    assert sun.data.type == "SUN" and round(sun.data.angle, 4) == 0.01 and round(sun.data.energy, 1) == 250.0
 
 
 def sky_seen(direction):

@@ -53,8 +53,8 @@ def test_unsupported_kinds_are_skipped_with_a_reason():
     assert rec is None and warns == ["light Tube: cylinder shape has no Blender light, not transferred"]
     rec, warns = light_rec("Lm", "CoronaLight", corona(intensityUnits=1), IDENTITY, 1.0)
     assert rec is None and warns == ["light Lm: intensity units 1 (not W/(sr.m2)) not transferred"]
-    rec, warns = light_rec("Sun", "VRaySun", {}, IDENTITY, 1.0)
-    assert rec is None and warns == ["light Sun: class VRaySun not transferred"]
+    rec, warns = light_rec("Sun", "VRayIES", {}, IDENTITY, 1.0)
+    assert rec is None and warns == ["light Sun: class VRayIES not transferred"]
 
 
 def test_features_blender_lights_lack_are_warned_not_dropped():
@@ -87,6 +87,83 @@ def test_ies_switched_on_without_a_file_is_no_profile():
     assert warns == []
 
 
+# ---------- V-Ray ----------
+def vray(**kw):
+    base = {"on": True, "type": 0, "normalizeColor": 0, "multiplier": 30.0, "color": [1.0, 1.0, 1.0],
+            "color_mode": 0, "size0": 10.0, "size1": 40.0, "DoubleSided": False, "invisible": False,
+            "affect_diffuse": True, "affect_specular": True, "affect_reflections": True, "texmap": None,
+            "texmap_on": True, "lightDistribution": 0.0}
+    return {**base, **kw}
+
+
+def test_vray_plane_sizes_are_half_lengths():
+    # measured in Max 2026 + V-Ray 7.5: size0=10, size1=40 draws a 20 x 80 plane along X x Y
+    rec, warns = light_rec("Panel", "VRayLight", vray(), IDENTITY, 0.001)
+    assert warns == []
+    assert (rec["type"], rec["shape"]) == ("AREA", "RECTANGLE") and rec["size"] == pytest.approx([0.02, 0.08])
+    # Default (image): color x multiplier is the visible surface value (Chaos docs) -> same pi * L * area as Corona
+    assert rec["power"] == pytest.approx(math.pi * 30 * 0.02 * 0.08)
+    assert rec["visible"] == {"camera": True, "glossy": True, "transmission": True} and rec["on"] is True
+
+
+def test_vray_sphere_and_disc_use_size0_as_radius():
+    sphere, _ = light_rec("Bulb", "VRayLight", vray(type=2), IDENTITY, 0.001)
+    assert sphere["type"] == "POINT" and sphere["radius"] == pytest.approx(0.01)
+    assert sphere["power"] == pytest.approx(math.pi * 30 * 4 * math.pi * 0.01 ** 2)
+    disc, _ = light_rec("Disc", "VRayLight", vray(type=4), IDENTITY, 0.001)
+    assert (disc["type"], disc["shape"]) == ("AREA", "DISK") and disc["size"] == pytest.approx([0.02, 0.02])
+    assert disc["power"] == pytest.approx(math.pi * 30 * math.pi * 0.01 ** 2)
+
+
+def test_vray_invisible_and_reflections_map_to_ray_visibility():
+    rec, _ = light_rec("L", "VRayLight", vray(invisible=True, affect_reflections=False, on=False), IDENTITY, 1.0)
+    assert rec["visible"] == {"camera": False, "glossy": False, "transmission": False} and rec["on"] is False
+
+
+def test_vray_kinds_blender_lacks_are_skipped_with_a_reason():
+    for t, kind in ((1, "dome"), (3, "mesh"), (5, "cylinder"), (6, "spot")):
+        rec, warns = light_rec("X", "VRayLight", vray(type=t), IDENTITY, 1.0)
+        assert rec is None and warns == [f"light X: VRayLight {kind} has no Blender light, not transferred"]
+    rec, warns = light_rec("W", "VRayLight", vray(normalizeColor=3), IDENTITY, 1.0)
+    assert rec is None and warns == ["light W: units 3 (not Default (image)) not transferred"]
+
+
+def test_vray_features_blender_lights_lack_are_warned():
+    rec, warns = light_rec("L", "VRayLight", vray(color_mode=1, DoubleSided=True, texmap={"class": "Bitmaptexture"},
+                                                  lightDistribution=0.5, affect_diffuse=False, affect_specular=False),
+                           IDENTITY, 1.0)
+    assert rec is not None
+    assert warns == ["light L: color_mode 1 not transferred, the color swatch is used",
+                     "light L: two-sided emission not transferred, Blender emits one side",
+                     "light L: directional 0.5 not transferred",
+                     "light L: texmap not transferred",
+                     "light L: affect diffuse off not transferred",
+                     "light L: affect specular off not transferred"]
+    _, warns = light_rec("L", "VRayLight", vray(type=2, DoubleSided=True, texmap={"class": "X"}, texmap_on=False),
+                         IDENTITY, 1.0)
+    assert warns == []
+
+
+def sun(**kw):
+    base = {"enabled": True, "intensity_multiplier": 1.0, "size_multiplier": 1.0, "filter_Color": [1.0, 0.9, 0.8],
+            "color_mode": 0, "invisible": False, "affect_diffuse": True, "affect_specular": True,
+            "sky_irradiance": 30.0}
+    return {**base, **kw}
+
+
+def test_vray_sun_is_a_sun_lamp_with_estimated_strength():
+    rows = [[1, 0, 0], [0, 0.5, 0.866], [0, -0.866, 0.5], [0, -1000, 1000]]  # shines along its -Z, like Blender
+    rec, warns = light_rec("Sun", "VRaySun", sun(intensity_multiplier=0.5), rows, 0.001)
+    assert rec["type"] == "SUN" and rec["power"] == pytest.approx(7 * 30.0 * 0.5)
+    assert rec["angle"] == pytest.approx(math.radians(0.53)) and rec["color"] == [1.0, 0.9, 0.8]
+    assert [r[2] for r in rec["matrix"][:3]] == [0, -0.866, 0.5]  # Blender's Z column = Max's row3
+    assert rec["on"] is True and rec["visible"]["camera"] is True
+    assert warns == ["light Sun: VRaySun strength estimated as 7x the sky's irradiance, not measured"]
+    rec, warns = light_rec("Sun", "VRaySun", sun(enabled=False, size_multiplier=4, color_mode=2), IDENTITY, 1.0)
+    assert rec["on"] is False and rec["angle"] == pytest.approx(math.radians(2.12))
+    assert "light Sun: color_mode 2 not transferred, filter_Color is used" in warns
+
+
 # ---------- environment ----------
 from plugins.max.bridge.dccmcp_max.lights import sky_from_probe  # noqa: E402
 
@@ -105,6 +182,22 @@ def test_sky_gradient_comes_from_what_max_evaluates():
     assert rec == {"type": "gradient", "zenith": pytest.approx([1.0, 1.0, 1.0]),
                    "horizon": pytest.approx([2.0, 1.0, 0.0]), "ground": pytest.approx([0.1, 0.1, 0.1]),
                    "blur": 0.3}
+
+
+def test_vray_sky_probe_is_latlong():
+    # renderMap of VRaySky (measured): top row near the zenith, middle row the horizon, lower half the ground
+    n = 9
+    g = [[[255 * 2] * 3] * n] + [[[255 * 3] * 3] * n] * 2 + [[[255] * 3] * n] + [[[25.5] * 3] * n] * 5
+    rec = sky_from_probe(g, blur=0.4, layout="latlong")
+    assert rec == {"type": "gradient", "zenith": pytest.approx([2.0] * 3), "horizon": pytest.approx([1.0] * 3),
+                   "ground": pytest.approx([0.1] * 3), "blur": 0.4}
+
+
+def test_sky_irradiance_of_a_uniform_latlong_sky_is_pi():
+    from plugins.max.bridge.dccmcp_max.lights import sky_irradiance
+    n = 65
+    g = [[[255.0] * 3] * n if y < n // 2 else [[0.0] * 3] * n for y in range(n)]
+    assert sky_irradiance(g) == pytest.approx(math.pi, rel=0.01)
 
 
 # ---------- cameras ----------

@@ -1,3 +1,4 @@
+import math
 """max plugin without 3ds Max: slot logic as pure functions, bridge commands against a stand-in rt,
 the backend against a real socket server running the bridge's respond()."""
 import re
@@ -969,6 +970,49 @@ def test_sky_with_a_sun_or_other_environment_is_reported(tmp_path):
     assert json.loads(Path(args["json_path"]).read_text(encoding="utf-8"))["sky"] is None
     rt = SkyRt([node("A")], None)
     assert Bridge(rt).handle("export_pbr", export_args(tmp_path))["scene_skipped"] == []
+
+
+class VRaySkyRt(SkyRt):
+    """renderMap of VRaySky is lat-long (measured): sky 2.0 above the horizon row, 1.0 on it, ground 0.1 below."""
+    def __init__(self, objects, env):
+        super().__init__(objects, env)
+        self.units = types.SimpleNamespace(SystemType=Name("millimeters"), SystemScale=1.0)
+        self.linked = []
+
+    def VRaySky(self):
+        return Obj("VRaySky", "textureMap", manual_sun_node=False, sun_node=None, blend_angle=0.1)
+
+    def renderMap(self, m, into=None, display=True):
+        self.linked.append((m.cls, m.manual_sun_node, getattr(m.sun_node, "name", None)))
+        n = into.n
+        c = lambda v: types.SimpleNamespace(r=v, g=v, b=v)  # noqa: E731
+        into.rows = [[c(510 if y < n // 2 else 255 if y == n // 2 else 25.5) for _ in range(n)] for y in range(n)]
+        return into
+
+
+def vray_sun(name="Sun"):
+    tm = types.SimpleNamespace(row1=P3(1, 0, 0), row2=P3(0, 1, 0), row3=P3(0, 0, 1), row4=P3(0, 0, 1000))
+    return Obj("VRaySun", "light", name=name, transform=tm, _hidden=("transform",), enabled=True,
+               intensity_multiplier=1.0, size_multiplier=1.0, filter_Color=Color(255, 255, 255), color_mode=0,
+               invisible=False, affect_diffuse=True, affect_specular=True)
+
+
+def test_export_writes_vray_sky_linked_to_the_scene_sun_and_the_sun(tmp_path):
+    from plugins.max.bridge.dccmcp_max.lights import sky_irradiance
+    sun = vray_sun()
+    env = Obj("VRaySky", "textureMap", manual_sun_node=False, sun_node=None, blend_angle=0.1)
+    rt = VRaySkyRt([node("A"), sun], env)
+    args = export_args(tmp_path)
+    r = Bridge(rt).handle("export_pbr", args)
+    man = json.loads(Path(args["json_path"]).read_text(encoding="utf-8"))
+    assert man["sky"] == {"type": "gradient", "zenith": [2.0, 2.0, 2.0], "horizon": [2.0, 2.0, 2.0],
+                          "ground": [0.1, 0.1, 0.1], "blur": pytest.approx(4 * math.sin(0.1))}
+    # V-Ray links an unlinked VRaySky to the scene's sun only at render time: the probe links it, then restores
+    assert ("VRaySky", True, "Sun") in rt.linked and (env.manual_sun_node, env.sun_node) == (False, None)
+    [light] = man["lights"]
+    grid = [[[510 if y < 16 else 255 if y == 16 else 25.5] * 3] * 33 for y in range(33)]
+    assert light["type"] == "SUN" and light["power"] == pytest.approx(7 * sky_irradiance(grid))
+    assert r["scene_skipped"] == ["light Sun: VRaySun strength estimated as 7x the sky's irradiance, not measured"]
 
 
 def camera(name, cls="Targetcamera", **props):
