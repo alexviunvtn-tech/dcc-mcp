@@ -1,0 +1,13 @@
+# 3ds Max scene -> Blender: one FBX, textures, lights, sky and cameras, materials rebuilt from the manifest.
+# max.materials only reports here (on_fail: warn); max.export_pbr skips what cannot transfer and lists it.
+contract: 1
+params:
+  split: scene
+steps:
+  - op: max.open
+  - check: max.materials
+    on_fail: warn
+  - op: max.export_pbr
+    params: {split: "{split}", allow_partial: true, rename_duplicates: true}
+  - op: blender.import_pbr
+  - check: blender.pbr_check

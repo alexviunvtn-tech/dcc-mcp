@@ -2,16 +2,18 @@
 
 One [MCP](https://modelcontextprotocol.io) server for DCC programs. The core knows nothing about any program: each program is a plugin in `plugins/`, and new operations and recipes are added as files, without touching the core.
 
-Three plugins ship with it:
+Four plugins ship with it:
 
 - **Krita** — through a small bridge that runs inside an open Krita window. Tested with Krita 5.3.2.1 and 5.3.4.1 on Windows.
 - **Blender** — in the background: every call is its own `blender -b`, so nothing needs installing in Blender. Tested with Blender 5.2.2 LTS on Windows: import and export in all seven formats, renders in Workbench and EEVEE.
 - **CapCut** (desktop) — edits CapCut's draft files while the project is closed: no window to drive, no account. Tested with CapCut 9.8.0 on Windows: clips, images, audio, text, cuts, speed, position, transitions, filters, effects and animations, each opened in CapCut afterwards.
+- **3ds Max** — through a bridge inside an open 3ds Max window. Its job is getting a scene into Blender with materials that look right: one FBX, the base color / roughness / metallic / normal textures, lights, sky and cameras, and a manifest from which Blender rebuilds every material. Tested with 3ds Max 2026.3.2 and Corona 14 on a real interior scene (924 objects, 6.7 million polygons, 404 materials, 96 lights).
 
 ```
 MCP client ──stdio──> dcc_mcp (core) ─┬─> plugins/krita/backend.py ──TCP 127.0.0.1──> dccmcp_bridge (inside Krita) ──> Krita Python API
                                       ├─> plugins/blender/backend.py ──blender -b --python runner.py──> bpy
-                                      └─> plugins/capcut/backend.py ──JSON──> CapCut draft folders (CapCut closed)
+                                      ├─> plugins/capcut/backend.py ──JSON──> CapCut draft folders (CapCut closed)
+                                      └─> plugins/max/backend.py ──TCP 127.0.0.1──> dccmcp_max (inside 3ds Max) ──> pymxs
 ```
 
 What the core gives every plugin:
@@ -45,6 +47,7 @@ What it costs:
 - Krita 5.x with Python plugins enabled (the default build has them), for the Krita plugin
 - Blender 4.2 or newer, for the Blender plugin
 - CapCut desktop and `ffprobe` from [ffmpeg](https://ffmpeg.org), for the CapCut plugin
+- 3ds Max 2026 (it brings Python 3.11 and PySide6), for the 3ds Max plugin; Corona is optional
 - An MCP client, for example Claude Desktop
 
 ## Install
@@ -65,6 +68,14 @@ python -m plugins.krita.install
 This copies the bridge to Krita's `pykrita` folder and enables it in `kritarc` (the old file is kept as `kritarc.bak`). If the bridge does not answer after Krita starts, enable **DCC-MCP Bridge** in *Settings → Configure Krita → Python Plugin Manager* and restart Krita.
 
 Check `dcc_mcp.toml`: `[krita] exe` must point to your Krita binary.
+
+Put the bridge into 3ds Max. Close Max first, then:
+
+```
+python -m plugins.max.install
+```
+
+This copies the bridge to your user `scripts\dccmcp` folder and a one-line starter to `scripts\startup`. When Max starts, the MAXScript Listener says `DCC-MCP bridge listening on port ...`. `[max] exe` in `dcc_mcp.toml` must point to `3dsmax.exe`.
 
 ## Connect to Claude Desktop
 
@@ -91,7 +102,7 @@ Or as a recipe: `run_recipe(name="krita_export", asset="test")` opens the asset 
 
 ## Tools
 
-`list_operations`, `describe_operation`, `run_operation`, `list_recipes`, `run_recipe`, `start_session`, `stop_session`, `session_status`, `import_asset`, `asset_history`, plus a plugin's most used operations as their own tools (`krita_open`, `krita_action`, `krita_save`, `blender_info`, `blender_export`, `blender_render`, `capcut_read`, `capcut_add`, `capcut_text`, `capcut_edit`, `capcut_apply`, `capcut_save`).
+`list_operations`, `describe_operation`, `run_operation`, `list_recipes`, `run_recipe`, `start_session`, `stop_session`, `session_status`, `import_asset`, `asset_history`, plus a plugin's most used operations as their own tools (`krita_open`, `krita_action`, `krita_save`, `blender_info`, `blender_export`, `blender_render`, `capcut_read`, `capcut_add`, `capcut_text`, `capcut_edit`, `capcut_apply`, `capcut_save`, `max_open`, `max_materials`, `max_export_pbr`, `blender_import_pbr`).
 
 ## Krita operations
 
@@ -119,6 +130,8 @@ Each step reads the asset's current version: a `.blend` opens; `fbx`, `obj`, `gl
 | `blender.save` | Save as a `.blend`: the next version |
 | `blender.export` | Export the next version: `glb` (default), `gltf`, `fbx`, `obj`, `usd`, `stl`, `ply`. `options` go to the exporter as keyword arguments |
 | `blender.render` | PNG preview: the next version. Without a camera one is placed to see every mesh, plus a sun if there is no light. Workbench by default; `BLENDER_EEVEE` or `CYCLES` on request |
+| `blender.import_pbr` | Read a `max.export_pbr` manifest: import the FBX, rebuild every material as a Principled BSDF, add lights, sky and cameras; save the next `.blend` |
+| `blender.pbr_check` | A check: what is really connected to each material, compared with what the manifest asked for |
 | `blender.python` | Any bpy script, then the scene is saved as the next `.blend`. Off unless `allow_raw = true` |
 
 ![Suzanne rendered by blender.render with EEVEE](docs/blender_render_example.png)
@@ -152,10 +165,41 @@ How it stays compatible with a format nobody documents:
 - **New things are copied from real ones.** Segments, text styles, transitions, filters, effects and animations are cloned from ones CapCut wrote, in this draft or another. So add one text layer and one audio clip by hand once, and apply by hand every effect you want the model to use: effects are CapCut catalogue downloads that the plugin cannot fetch.
 - **Every save is undoable.** The files it overwrites go to `<draft>/.dccmcp_backup/<time>/` first.
 
+## 3ds Max operations
+
+| Key | What it does |
+| --- | --- |
+| `max.open` | Open a `.max` version in the window. `search_dirs`: extra folders where Max looks for textures with broken paths |
+| `max.info` | Objects with class, faces and material |
+| `max.materials` | A check: for every material, what feeds base color, roughness, metallic and normal, and what will not transfer |
+| `max.export_pbr` | The scene for Blender: one FBX (`split: object` for one per object), the four textures per material, lights, sky, cameras and the manifest (`.json`, the asset's newest version) |
+| `max.save` | Save the next `.max` version |
+| `max.python` | Any Python with pymxs inside Max. Off unless `allow_raw = true` |
+
+The flow: `import_asset(name="house", path="D:\\scenes\\house.max")`, `max_open`, `max_materials`, `max_export_pbr` (with `allow_partial: true, rename_duplicates: true` for a real scene), `blender_import_pbr`, then `run_operation(key="blender.pbr_check", asset="house")`. As a recipe: `plugins/max/examples/max_to_blender.yaml`.
+
+### 3ds Max → Blender: what transfers
+
+FBX on its own loses Max materials: Blender gets a plain colour or the wrong texture. Here Max says what feeds each slot, and Blender builds the material from that, so nothing is guessed on either side.
+
+- **Materials.** Physical, OpenPBR, PBR Metal/Rough, Standard, Multi/Sub-Object, CoronaPhysicalMtl, CoronaLayeredMtl (its base material), CoronaRaySwitchMtl (the material the camera sees), CoronaLightMtl (emission: colour or texture, strength = Corona intensity). VRayMtl is in the table from the V-Ray docs, untested. An unknown class is reported with its property names, never guessed.
+- **Textures.** A plain image is copied as it is. Anything Max changes on the way (tiling, Color Correction, Mix, Composite, an unusual gamma) is baked by Max itself with `renderMap` (`bake_size`, 4096 by default). Each image goes to Blender in the colour space Max reads it in (sRGB or Non-Color). Glossiness is inverted to roughness; normal maps keep their flip-green setting; a height map in a bump slot becomes a Bump node.
+- **Maps that depend on geometry or view** (Falloff, Noise, Cellular, Dent, Triplanar, Corona AO) cannot be baked over UV. Their effect is dropped and the first image inside them is used, or Blender's default if there is none; each case is in the report.
+- **Bake cache.** Baked maps are kept in `work/<asset>/bake_cache`. An unchanged map (same map tree, same source files, same size) is not baked again: on the test scene a repeat export went from about 5 minutes to under 2.
+- **Lights.** CoronaLight spheres, rectangles and disks go to a `Lights` collection with size, colour, visibility and power. Corona's default unit is W/(sr·m²), its "image" units; Blender's power for the same radiance is π × intensity × emitting area in m², checked by rendering in Blender 5.2. IES profiles, directionality and cylinder lights are reported, not transferred.
+- **Sky.** A CoronaSky environment becomes Blender's World: the zenith, horizon and ground colours are read from what Max evaluates, not from a formula. The sun direction is not transferred.
+- **Cameras.** Position, horizontal field of view (what Max's `fov` always is), clipping, the render size and the active camera go to a `Cameras` collection. Physical camera lens shift and tilt are reported.
+- **Not exported:** particle emitters, light and camera targets, objects without faces.
+- **Names.** `rename_duplicates: true` gives clashing material and object names `_2`, `_3` for the export only and restores them afterwards; the scene in the window is left as it was.
+- **Colour.** In 3ds Max's Gamma colour mode, colour values are already linear (gamma only changes how the picker shows them), the same space Blender uses. Other colour modes are reported.
+
+Every export ends with a list of what did not transfer. Nothing is written back into the `.max` file.
+
 ## Security
 
 - The bridge listens on `127.0.0.1` only, on a port the OS picks. Every request must carry a token that Krita writes to `krita/dccmcp_bridge.json` in your user profile; it changes on every Krita start.
-- `krita.python` and `blender.python` run any code the model sends. They are off by default; turn them on in `dcc_mcp.toml` only if you want that.
+- The 3ds Max bridge works the same way: `127.0.0.1` only, a token in `%LOCALAPPDATA%\Autodesk\3dsMax\dccmcp_bridge.json` that changes on every Max start.
+- `krita.python`, `blender.python` and `max.python` run any code the model sends. They are off by default; turn them on in `dcc_mcp.toml` only if you want that.
 - Asset names are checked so files stay inside the work folder; CapCut draft names must be folders directly inside CapCut's drafts folder.
 - The CapCut plugin writes into CapCut's own project folders. It backs up every file first and refuses to write while the project is open in CapCut.
 
@@ -171,6 +215,8 @@ How it stays compatible with a format nobody documents:
 - Blender works only in the background: no live window yet, and every call starts Blender again, which costs a few seconds.
 - The model gets JSON back, not a picture of the canvas.
 - CapCut: the project must be closed; no new projects (make one in CapCut); only effects you have applied by hand once; Pro effects still need Pro to export. Tested on 9.8.0 only, and CapCut 10.x is reported to reject drafts written by other tools.
+- 3ds Max works only with an open window (`live`), on Windows. Tested with 3ds Max 2026.3.2 and Corona 14; V-Ray is not tested.
+- Max → Blender: a long export can outlast the client's wait for an answer. It still finishes and is logged; `asset_history` shows the result.
 - Windows is the tested platform. The code has Linux paths for the bridge and installer, but they are untested.
 
 ## License

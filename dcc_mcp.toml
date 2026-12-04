@@ -1,4 +1,4 @@
-plugins = ["krita", "blender", "capcut"]
+plugins = ["krita", "blender", "capcut", "max"]
 recipes_dir = "recipes"
 work_dir = "work"            # imported files and their versions; or set DCC_MCP_WORK_DIR
 
@@ -19,3 +19,10 @@ allow_raw = false            # true enables blender.python: any bpy script in ba
 # drafts_dir = 'C:\Users\<you>\AppData\Local\CapCut\User Data\Projects\com.lveditor.draft'   # this is the default
 ffprobe = "ffprobe"          # or the full path to ffprobe.exe (from ffmpeg); reads the length and size of media files
 allow_raw = false            # true enables capcut.raw: deep-merge any JSON into a draft
+
+[max]
+exe = 'C:\Program Files\Autodesk\3ds Max 2026\3dsmax.exe'
+default_mode = "live"        # only live for now: the bridge runs inside an open 3ds Max window
+allow_raw = false            # true enables max.python: any Python with pymxs inside Max
+# start_timeout = 180        # seconds to wait for Max and the bridge after launching
+call_timeout = 3600          # seconds one command may take (a whole scene with many maps to bake)

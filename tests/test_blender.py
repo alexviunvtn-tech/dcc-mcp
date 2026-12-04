@@ -160,3 +160,100 @@ def test_main_writes_error_result_instead_of_crashing(run_mod, tmp_path, monkeyp
     monkeypatch.setattr(sys, "argv", ["blender", "-b", "--python", "runner.py", "--", str(req), str(res)])
     run_mod.main()
     assert json.loads(res.read_text(encoding="utf-8")) == {"ok": False, "error": "unknown command 'teleport'"}
+
+
+# ---------- PBR import: pure parts ----------
+def test_node_plan_sets_colorspace_invert_and_normal(run_mod, tmp_path):
+    entry = {"base_color": {"file": "B_base_color.png", "uv": 1},
+             "roughness": {"file": "B_roughness.png", "uv": 1, "invert": True},
+             "metallic": {"value": 0.0},
+             "normal": {"file": "B_normal.png", "uv": 2, "max_flip_green": False}}
+    plan = run_mod.node_plan(entry, tmp_path)
+    assert plan["Base Color"] == {"image": str(tmp_path / "B_base_color.png"), "colorspace": "sRGB",
+                                  "invert": False, "normal": False, "bump": False, "flip_green": False, "uv": 1}
+    assert plan["Roughness"]["colorspace"] == "Non-Color" and plan["Roughness"]["invert"] is True
+    assert plan["Metallic"] == {"value": 0.0}
+    assert plan["Normal"]["normal"] is True and plan["Normal"]["uv"] == 2
+    assert plan["Normal"]["flip_green"] is run_mod.MAX_NORMAL_DIRECTX  # Max flag off: flip only if Max is DirectX
+    flipped = run_mod.node_plan({"normal": {"file": "n.png", "uv": 1, "max_flip_green": True}}, tmp_path)
+    assert flipped["Normal"]["flip_green"] is (not run_mod.MAX_NORMAL_DIRECTX)
+
+
+def test_compare_reports_each_difference(run_mod):
+    expected = {"Roughness": {"image": "C:/t/B_roughness.png", "colorspace": "Non-Color", "invert": True,
+                              "normal": False, "flip_green": False, "uv": 1},
+                "Metallic": {"value": 0.0}}
+    same = {"Roughness": {"image": "D:/x/B_roughness.png", "colorspace": "Non-Color", "invert": True,
+                          "normal": False}, "Metallic": {"value": 0.0}}
+    assert run_mod.compare("B", same, expected) == []
+    wrong = {"Roughness": {"image": "D:/x/B_roughness.png", "colorspace": "sRGB", "invert": True,
+                           "normal": False}, "Metallic": None}
+    assert run_mod.compare("B", wrong, expected) == ["B.Roughness: expected Non-Color, got sRGB",
+                                                     "B.Metallic: expected value 0.0, got nothing"]
+    assert run_mod.compare("B", {"Roughness": None, "Metallic": {"value": 0.0}}, expected) == [
+        "B.Roughness: expected image B_roughness.png, got nothing"]
+
+
+# ---------- PBR import: dispatch and operations ----------
+def test_import_pbr_does_not_load_the_json_first(run_mod, monkeypatch):
+    got = []
+    monkeypatch.setattr(run_mod, "import_pbr", lambda manifest, output: got.append((manifest, output)) or {"ok": 1})
+    assert run_mod.handle({"cmd": "import_pbr", "input": "C:/a/v3.json", "output": "C:/a/v4.blend"}) == {"ok": 1}
+    assert got == [("C:/a/v3.json", "C:/a/v4.blend")] and run_mod.calls == []
+
+
+class PbrBlender(FakeBlender):
+    def __init__(self, check=None, warnings=()):
+        super().__init__()
+        self.check, self.warnings = check or {"materials": {}, "mismatches": []}, list(warnings)
+
+    def __call__(self, argv, **kw):
+        req = json.loads(Path(argv[-2]).read_text(encoding="utf-8"))
+        if req["cmd"] not in ("import_pbr", "pbr_check"):
+            return super().__call__(argv, **kw)
+        self.calls.append((argv, req))
+        if req["output"]:
+            Path(req["output"]).write_text("blend", encoding="utf-8")
+        result = ({"parts": 1, "materials": 1, "warnings": self.warnings} if req["cmd"] == "import_pbr"
+                  else self.check)
+        Path(argv[-1]).write_text(json.dumps({"ok": True, "result": result}), encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def pbr_runner(tmp_path, fake, source):
+    reg = Registry()
+    register(reg, {})
+    reg.backends["blender"] = lambda: backend(tmp_path, fake)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    src = tmp_path / source
+    src.write_text("{}", encoding="utf-8")
+    assets = AssetStore(tmp_path / "work")
+    assets.import_file("house", src)
+    return Runner(reg, assets)
+
+
+def test_blender_ops_registered_and_import_pbr_needs_json(tmp_path):
+    rep = pbr_runner(tmp_path, PbrBlender(), "house.fbx").run_op("blender.import_pbr", "house")
+    assert rep["status"] == "fail" and "max.export_pbr" in rep["notes"]
+    fake = PbrBlender(warnings=["material Glass.001 not in manifest"])
+    r = pbr_runner(tmp_path / "b", fake, "house.json")
+    rep = r.run_op("blender.import_pbr", "house")
+    assert rep["status"] == "warn" and "Glass.001" in rep["notes"]
+    assert [q["cmd"] for _, q in fake.calls if q["cmd"] != "ping"] == ["import_pbr"]
+    assert r.assets.info("house")["versions"] == ["v001_house.json", "v002_blender.blend"]
+
+
+def test_pbr_check_fails_on_mismatches(tmp_path):
+    fake = PbrBlender(check={"materials": {}, "mismatches": ["B.Roughness: expected Non-Color, got sRGB"]})
+    rep = pbr_runner(tmp_path, fake, "house.blend").run_op("blender.pbr_check", "house")
+    assert rep["status"] == "fail" and "Non-Color" in rep["notes"]
+    ok = pbr_runner(tmp_path / "b", PbrBlender(), "house.blend").run_op("blender.pbr_check", "house")
+    assert ok["status"] == "ok"
+
+
+
+def test_node_plan_takes_colorspace_and_bump_from_the_manifest(run_mod, tmp_path):
+    plan = run_mod.node_plan({"roughness": {"file": "r.png", "uv": 1, "colorspace": "sRGB"},
+                              "normal": {"file": "h.png", "uv": 1, "colorspace": "sRGB", "bump": True}}, tmp_path)
+    assert plan["Roughness"]["colorspace"] == "sRGB"  # Max read it with gamma 2.2: match what Max shows
+    assert plan["Normal"]["bump"] is True and plan["Normal"]["normal"] is False and plan["Normal"]["flip_green"] is False
