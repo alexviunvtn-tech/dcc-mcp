@@ -103,6 +103,20 @@ def test_standard_glossiness_value_becomes_roughness():
     assert r["slots"]["metallic"] == {"kind": "value", "value": 0.0}
 
 
+def test_corona_legacy_mtl_glossiness_becomes_roughness_and_maps_are_read():
+    # property names read in 3ds Max 2026 + Corona 14 (Khokhlovsky scene: 153 CoronaLegacyMtl)
+    snap = {"name": "Bark", "class": "CoronaLegacyMtl", "objects": [], "subs": [],
+            "props": {"colorDiffuse": [0.5, 0.4, 0.3], "texmapDiffuse": bmp("C:/t/d.png"), "texmapOnDiffuse": True,
+                      "mapAmountDiffuse": 100.0, "reflectGlossiness": 0.3, "texmapReflectGlossiness": None,
+                      "texmapOnReflectGlossiness": True, "mapamountReflectGlossiness": 100.0,
+                      "texmapBump": None, "texmapOnBump": True}}
+    [r] = report_all([snap], [])
+    assert r["verdict"] != "fail"
+    assert r["slots"]["base_color"]["kind"] == "file"
+    assert r["slots"]["roughness"] == {"kind": "value", "value": 0.7}
+    assert r["slots"]["metallic"] == {"kind": "value", "value": 0.0}
+
+
 def test_map_switched_off_counts_as_no_map():
     [r] = report_all([phys("Off", roughness_map=bmp("C:/t/r.png"), roughness_map_on=False)], [])
     assert r["slots"]["roughness"] == {"kind": "value", "value": 0.4}

@@ -108,6 +108,14 @@ TABLE: dict[str, dict[str, SlotRule]] = {
         "metallic": SlotRule("metalnessTexmap", "metalnessMode", on="metalnessTexmapOn"),  # mode: 0 dielectric, 1 metal
         "normal": SlotRule("baseBumpTexmap", on="baseBumpTexmapOn"),
     },
+    "CoronaLegacyMtl": {  # the old CoronaMtl; property names read in 3ds Max 2026 + Corona 14
+        "base_color": SlotRule("texmapDiffuse", "colorDiffuse", on="texmapOnDiffuse", amount="mapAmountDiffuse"),
+        # shortcut: roughness = 1 - glossiness (pbrMode on); levelDiffuse and the bump amount are not transferred
+        "roughness": SlotRule("texmapReflectGlossiness", "reflectGlossiness", always_invert=True,
+                              on="texmapOnReflectGlossiness", amount="mapamountReflectGlossiness"),
+        "metallic": SlotRule(default=0.0),
+        "normal": SlotRule("texmapBump", on="texmapOnBump"),
+    },
     "PBRMetalRough": {
         "base_color": SlotRule("base_color_map", "baseColor"),
         "roughness": SlotRule("roughness_map", "roughness", invert="useGlossiness"),
